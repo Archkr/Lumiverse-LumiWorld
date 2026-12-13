@@ -1285,11 +1285,11 @@ describe("v0.6 World tab, per-chat notes, injection controls, and Jev presets", 
     harness.destroy();
   });
 
-  test("registers the sidebar tab as World with the revamped globe icon", () => {
+  test("registers the sidebar tab as World with the custom ringed-world icon", () => {
     const harness = mount(makeState());
     expect(harness.drawerOptions.shortName).toBe("World");
     expect(harness.drawerOptions.iconSvg).toContain("<circle");
-    expect(harness.drawerOptions.iconSvg).toContain("<ellipse");
+    expect(harness.drawerOptions.iconSvg).toContain("rotate(-28 12 12)");
     expect(harness.root.querySelector(".lw-icon svg circle")).not.toBeNull();
     harness.destroy();
   });
