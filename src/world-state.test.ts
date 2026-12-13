@@ -1,13 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import type { JevGateRecord } from "./shared";
 import {
+  applyManualWorldStateEdit,
   applyWorldStatePatch,
   commitWorldState,
   defaultWorldState,
+  defaultWorldStateDocument,
+  forkWorldStateDocument,
+  formatClockMinutes,
   loadWorldState,
   normalizeWorldState,
+  normalizeWorldStateDocument,
   projectWorldState,
+  recordWorldStateCheckpoint,
+  resolveBaselineForGeneration,
+  rollbackWorldStateForDeletedMessages,
   saveWorldState,
+  syncWorldStateForSwipe,
   validateThreadLabel,
   worldStatePath,
   type WorldStateStore,
@@ -118,14 +127,89 @@ describe("world state patches", () => {
 });
 
 describe("committing gate decisions", () => {
-  test("advances tension only when the scene-state gates answered", () => {
+  test("advances tension as an additive delta when scene-state gates answer", () => {
     const committed = commitWorldState(defaultWorldState(), [
       record({ gateId: "scene_state_tracking", value: true, probability: 0.9 }),
       record({ gateId: "scene_state_diff", value: 4, primitive: "score" }),
       record({ gateId: "relationship_deltas", value: 4, primitive: "score" }),
-    ], "Make the storm worsen.");
-    expect(committed.tension).toBe(4);
+    ], "Make the storm worsen.", { activeCharacterName: "Ada" });
+    // Score 4 => +2 delta from 0 => 2 (clamped 0..5).
+    expect(committed.tension).toBe(2);
     expect(committed.turn).toBe(1);
+    expect(committed.relationships).toEqual([{ character: "Ada", stance: 2, updatedTurn: 1 }]);
+    // Second turn with score 4 adds another +2 => 4.
+    const next = commitWorldState(committed, [
+      record({ gateId: "scene_state_tracking", value: true }),
+      record({ gateId: "scene_state_diff", value: 4, primitive: "score" }),
+    ], null);
+    expect(next.tension).toBe(4);
+    // Score 0 => -2 delta => 2.
+    const eased = commitWorldState(next, [
+      record({ gateId: "scene_state_tracking", value: true }),
+      record({ gateId: "scene_state_diff", value: 0, primitive: "score" }),
+    ], null);
+    expect(eased.tension).toBe(2);
+  });
+
+  test("applies gate-phase time_clock and npc_entry_exit alongside verify records", () => {
+    const committed = commitWorldState(
+      defaultWorldState(),
+      [record({ gateId: "scene_state_tracking", value: true })],
+      null,
+      {
+        gateRecords: [
+          record({ gateId: "time_clock", phase: "gate", primitive: "choice", value: "hours" }),
+          record({ gateId: "npc_entry_exit", phase: "gate", primitive: "choice", value: "enter_new" }),
+        ],
+      },
+    );
+    expect(committed.clockMinutes).toBe(120);
+    expect(committed.hooks.map((h) => h.label)).toContain("A new character has entered the scene");
+  });
+
+  test("supports standalone Director state_patch commits without Jev and respects lockedFields", () => {
+    const lockedBase = applyManualWorldStateEdit(defaultWorldState(), {
+      location: "Locked Lighthouse",
+      toggleLock: { field: "location", locked: true },
+    });
+    const committed = commitWorldState(lockedBase, [], "The Smugglers' Signal", {
+      jevUsed: false,
+      directorPatch: {
+        location: "Harbour Docks",
+        dangerDelta: 2,
+        tensionDelta: 1,
+        charactersAdd: ["Ada", "Rook"],
+        hookAdd: "Flickering lantern in the cove",
+        pressureAdd: "Coast guard cutter approaching",
+        relationshipDelta: { character: "Rook", delta: -2 },
+        clockAdvanceMinutes: 45,
+      },
+    });
+    expect(committed.location).toBe("Locked Lighthouse");
+    expect(committed.danger).toBe(2);
+    expect(committed.tension).toBe(1);
+    expect(committed.characters).toEqual(["Ada", "Rook"]);
+    expect(committed.hooks.map((h) => h.label)).toContain("Flickering lantern in the cove");
+    expect(committed.offscreenPressures.map((p) => p.label)).toContain("Coast guard cutter approaching");
+    expect(committed.threads.map((t) => t.label)).toContain("The Smugglers' Signal");
+    expect(committed.relationships).toEqual([{ character: "Rook", stance: -2, updatedTurn: 1 }]);
+    expect(committed.clockMinutes).toBe(45);
+    expect(projectWorldState(committed)).toContain("Offscreen pressures: Coast guard cutter approaching");
+    expect(formatClockMinutes(135)).toBe("2h 15m");
+  });
+
+  test("withholds speculative concrete mutations when claim_extraction is confidently false", () => {
+    const committed = commitWorldState(defaultWorldState(), [
+      record({ gateId: "scene_state_tracking", value: true }),
+      record({ gateId: "claim_extraction", value: false }),
+      record({ gateId: "scene_state_diff", value: 3, primitive: "score" }),
+    ], "Imagined thread", {
+      directorPatch: { location: "Speculative place", charactersAdd: ["Ghost"] },
+    });
+    expect(committed.location).toBeNull();
+    expect(committed.characters).toEqual([]);
+    expect(committed.threads).toEqual([]);
+    expect(committed.tension).toBe(1);
   });
 
   test("ignores a gate whose answer was escalated to a fallback", () => {
@@ -228,5 +312,40 @@ describe("persistence", () => {
     expect(worldStatePath("chat-1")).toBe("chats/chat-1/world.json");
     expect(worldStatePath("../../etc/passwd")).toBe("chats/.._.._etc_passwd/world.json");
     expect(worldStatePath("")).toBe("chats/unscoped/world.json");
+  });
+
+  test("migrates v1 flat world state files and manages timeline checkpoints across swipes, deletes, and forks", () => {
+    const migrated = normalizeWorldStateDocument({ version: 1, turn: 2, location: "Old Pier", tension: 3 });
+    expect(migrated.version).toBe(2);
+    expect(migrated.state.location).toBe("Old Pier");
+    expect(migrated.checkpoints).toEqual([]);
+
+    const s1 = applyWorldStatePatch(defaultWorldState(), { location: "Pier", tension: 1 }, 1);
+    const s2a = applyWorldStatePatch(s1, { location: "Lighthouse", tension: 3 }, 2);
+    const s2b = applyWorldStatePatch(s1, { location: "Tavern", tension: 1 }, 2);
+
+    let doc = defaultWorldStateDocument();
+    doc = recordWorldStateCheckpoint(doc, { messageId: "m1", swipeId: 0, parentMessageId: null, state: s1, committedAt: 10 });
+    doc = recordWorldStateCheckpoint(doc, { messageId: "m2", swipeId: 0, parentMessageId: "m1", state: s2a, committedAt: 20 });
+
+    // Swiping m2 starts from m1's state rather than stacking on s2a.
+    expect(resolveBaselineForGeneration(doc, { generationType: "swipe", excludeMessageId: "m2" }).location).toBe("Pier");
+
+    doc = recordWorldStateCheckpoint(doc, { messageId: "m2", swipeId: 1, parentMessageId: "m1", state: s2b, committedAt: 30 });
+    expect(doc.state.location).toBe("Tavern");
+
+    // Navigating back to swipe 0 restores Lighthouse.
+    doc = syncWorldStateForSwipe(doc, "m2", 0, "navigated", 0);
+    expect(doc.state.location).toBe("Lighthouse");
+
+    // Forking at m1 trims m2 checkpoints.
+    const forked = forkWorldStateDocument(doc, "m1");
+    expect(forked.state.location).toBe("Pier");
+    expect(forked.checkpoints).toHaveLength(1);
+
+    // Deleting m2 rolls back to m1.
+    const rolled = rollbackWorldStateForDeletedMessages(doc, ["m2"]);
+    expect(rolled.state.location).toBe("Pier");
+    expect(rolled.checkpoints).toHaveLength(1);
   });
 });

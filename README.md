@@ -4,7 +4,7 @@
 
 **A private Director for your next Lumiverse reply.**
 
-[![Version](https://img.shields.io/badge/version-0.5.2-8b7cf6)](./spindle.json)
+[![Version](https://img.shields.io/badge/version-0.6.0-8b7cf6)](./spindle.json)
 [![Lumiverse](https://img.shields.io/badge/Lumiverse-%E2%89%A5%201.2.5-d4a35a)](https://github.com/prolix-oc/Lumiverse)
 [![License](https://img.shields.io/badge/license-Lumiverse%20Community%202.0-6f9f78)](./LICENSE.md)
 
@@ -50,15 +50,18 @@ Prompt previews, including LumiCache’s automatic health checks, skip the Direc
 | Feature | What it does |
 |---|---|
 | **Direction before each reply** | Prepares a fresh note about what should change, how NPCs should respond, and what should remain unresolved. |
-| **Your choice of model** | Uses a saved Lumiverse connection with an optional model override. |
-| **Selective triggers** | Runs before new replies, continuations, regenerations, swipes, and impersonations only when selected. |
-| **Context controls** | Includes recent chat history plus optional character, persona, and activated World Info context. |
-| **Private guidance** | Accepts your own notes for the Director without adding them as a visible chat message. |
-| **One drawer** | Keeps setup and everyday controls together, with notes and advanced settings expandable in place. |
+| **Cache-friendly placement** | Defaults to inserting the Director note right before the latest user message (or at custom chat depth / top), keeping prefix KV caches warm. |
+| **Editable World State ledger** | Tracks per-chat location, tension, danger, clock, present cast, threads, hooks, offscreen pressures, and relationships — editable & lockable in the **World** tab, and synced across swipes, deletions, and chat forks. |
+| **Per-chat & one-shot notes** | Keep story-specific notes isolated per chat, queue one-shot guidance that auto-clears after the next reply lands, or share global notes across chats. |
+| **Cadence & Command Palette** | Run every N turns, force the next reply on demand, or trigger quick actions from Lumiverse's Command Palette (`Cmd/Ctrl+K`). |
+| **Your choice of model** | Uses a saved Lumiverse connection with an optional model override (plus an optional strong target for Jev routing). |
+| **Selective triggers** | Runs before new replies, continuations, regenerations, swipes, and impersonations only when selected, forwarding rejected swipes and regeneration feedback automatically. |
+| **Context controls** | Includes recent chat history plus optional character, persona, Scene State, and parallel-fetched activated World Info context. |
+| **Three-view drawer** | **Director**, **World**, and **Jev** views inside one tab, with live progress indicators and a recent Director turn history viewer. |
 | **Automatic saving** | Saves edits as you make them and retains the draft for retry if a save fails. |
-| **Inspectable output** | Attributes the injected system block as **LumiWorld Director** in Prompt Breakdown. |
-| **Graceful failure** | Continues the normal generation without a Director note if the Director fails or times out. |
-| **Jev decisions** | Optional: asks a System One model whether a turn needs the Director at all, verifies the draft, and records every decision. |
+| **Inspectable output** | Attributes the injected block as **LumiWorld Director** at its exact inserted index in Prompt Breakdown. |
+| **Graceful failure & cancellation** | Continues normal generation if the Director fails or times out, and aborts in-flight calls immediately if you stop a generation. |
+| **Optional Jev companion** | Asks a fast System One Decision model whether a turn needs the Director, compacts/filters context, verifies drafts, and offers 1-click gate presets (**Core**, **Lite**, **Strict**, **Storyteller**). |
 | **Prompt presets** | Save named system/user prompt pairs and switch between them while keeping the built-in defaults. |
 
 ## How it works
@@ -78,11 +81,11 @@ flowchart TD
     G --> I[Chat model writes reply with the note]
 ```
 
-1. **A selected generation begins.** LumiWorld checks whether the Director is enabled for that reply type.
-2. **If Jev is available, it answers the pre-Director questions.** A confident “no” from Smart Director triggering skips the Director. Other accepted answers select context/model or become private guidance.
-3. **The Director receives its selected context and writes a directive.** The built-in prompt asks for concrete changes, NPC pressure, consequences, and what stays unresolved. The note is limited to 2,200 characters.
-4. **If Jev is available, it checks the draft.** A violation or inconclusive key guardrail triggers one repair attempt and a recheck.
-5. **The chat model receives only a cleared note.** LumiWorld prepends a system block named **LumiWorld Director**. If a key check remains unresolved after repair, the original prompt passes through without the note.
+1. **A selected generation begins.** LumiWorld checks whether the Director is enabled for that reply type and turn cadence (unless forced or steered by a one-shot note).
+2. **If Jev is available, it answers the pre-Director questions.** A confident “no” from Smart Director triggering skips the Director (unless forced). Other accepted answers filter context, compact history, route to a strong model, or become private guidance.
+3. **The Director receives its selected context (including Scene State, chat/one-shot notes, and any regen/swipe feedback) and writes a directive.** The built-in prompt asks for concrete changes, NPC pressure, consequences, what stays unresolved, and an optional structured `state_patch`. LumiWorld imposes no fixed output character limit.
+4. **If Jev is available, it checks the draft.** A confirmed violation (including ignoring explicit Director notes when User-intent arbitration is enabled) or inconclusive key guardrail triggers one repair attempt and a recheck; Contradiction localization prefers targeted patching when applicable.
+5. **The chat model receives only a cleared note.** LumiWorld inserts the **LumiWorld Director** block at your configured placement (default: right before the latest user message, preserving prefix KV caches) and commits the staged World State checkpoint + one-shot note clear once the visible reply succeeds.
 
 No macro needs to be added to your character card or preset for the Director to work.
 
@@ -91,7 +94,7 @@ No macro needs to be added to your character card or preset for the Director to 
 | Requirement | Value |
 |---|---|
 | Lumiverse | `1.2.5` or newer; Jev additionally checks the host’s `decisions-v1` capability |
-| Extension version | `0.5.2` |
+| Extension version | `0.6.0` |
 | Director connection | An explicitly selected Lumiverse connection profile with a usable model |
 | Essential permissions | `interceptor` and `generation`; `decisions` for Jev |
 | Build output | Committed `dist/backend.js` and `dist/frontend.js` |
@@ -204,9 +207,9 @@ For example, Jev might return **Pacing control: tighten, confidence 0.82** and *
 
 | # | Decision | What Jev decides | Today | Default |
 |---:|---|---|---|---|
-| 13 | Time and clock control | No time change, minutes, hours, or a day or more. | **Guidance.** The saved clock is not currently advanced by this answer. | Off |
+| 13 | Time and clock control | No time change, minutes, hours, or a day or more. | **Guidance + State:** advances the saved in-world clock when Director does not supply an exact minute delta. | Off |
 | 14 | Environment and conditions | Unchanged, weather, light, location state, or worsening. | **Guidance** | Off |
-| 15 | NPC entry and exit | None, known NPC enters, new NPC enters, or someone exits. | **Guidance.** The saved cast is not currently updated by this answer. | Off |
+| 15 | NPC entry and exit | None, known NPC enters, new NPC enters, or someone exits. | **Guidance + State:** records an entry hook when a new NPC enters and no specific cast delta was supplied. | Off |
 | 16 | Consequence propagation | Contained, faction, relationship, thread, or broad effects. | **Guidance** | Off |
 
 #### Guardrails — 6 questions after the Director
@@ -215,7 +218,7 @@ For example, Jev might return **Pacing control: tighten, confidence 0.82** and *
 |---:|---|---|---|---|
 | 17 | Director verification | Clean, violation, or uncertain: does the draft contradict, repeat, or prematurely resolve something? | **Repair** on confident violation. | On |
 | 18 | Player agency guard | Does the draft decide the player character's thoughts, words, or actions? **Yes means a problem.** | **Repair** on yes or an inconclusive answer; withhold if the recheck is not clean. | On |
-| 19 | User-intent arbitration | Does the draft follow the player's instruction, world momentum, both, or is there no instruction? | **Record** only at present. | Off |
+| 19 | User-intent arbitration | Does the draft follow the player's instruction, world momentum, both, or is there no instruction? | **Repair:** runs when Director notes are present; triggers a `patch` repair if the draft sets explicit notes aside (`follows_world`). | Off |
 | 20 | Duplicate suppression | New, repeated, or near-duplicate development? | **Repair** on repeat or an inconclusive answer; withhold if unresolved. | On |
 | 21 | Continuity guard | Consistent, violation, or uncertain against established facts? | **Repair** on violation or an inconclusive answer; withhold if unresolved. | On |
 | 22 | Intensity and boundary gating | Within range, borderline, or out of range? | **Repair** on out of range or an inconclusive answer; withhold if unresolved. | On |
@@ -224,12 +227,12 @@ For example, Jev might return **Pacing control: tighten, confidence 0.82** and *
 
 | # | Decision | What Jev checks | Today | Default |
 |---:|---|---|---|---|
-| 23 | Claim extraction | Does the draft assert a concrete fact or change? Yes/no. | **Record** only at present. | Off |
-| 24 | Contradiction localization | Is a contradiction limited to one replaceable element? Yes/no. | **Record** only; the repair path does not consult it. | Off |
+| 23 | Claim extraction | Does the draft assert a concrete fact or change? Yes/no. | **State:** a confident **no** withholds speculative concrete state mutations (location, cast, hooks, pressures, threads). | Off |
+| 24 | Contradiction localization | Is a contradiction limited to one replaceable element? Yes/no. | **Repair:** when confidently **yes** and `repair_strategy` did not override, prefers targeted `patch` over `full_retry`. | Off |
 | 25 | Repair strategy | Accept, retry fully, patch, soften, or drop a claim. | **Repair:** selects the style only if another guardrail triggered repair. | Off |
 | 26 | Scene state tracking | Did the draft change something worth saving? Yes/no. | **State:** gates the derived update after the reply lands. | On |
-| 27 | Scene state diff | Five levels from tension falling sharply to rising sharply. | **State:** currently sets a stored tension level; despite its name, it is not applied as a delta. | Off |
-| 28 | Relationship deltas | Five levels from more hostile to more trusting. | **State:** stores a generic scene stance; it does not identify a named NPC. | Off |
+| 27 | Scene state diff | Five levels from tension falling sharply to rising sharply. | **State:** applied as an additive delta (`score - 2`) to stored tension, clamped `0–5`. | Off |
+| 28 | Relationship deltas | Five levels from more hostile to more trusting. | **State:** applied to the named NPC from the Director's patch or active character when known. | Off |
 | 29 | Thread lifecycle | Continue, resolve, dormant, or abandon the developed thread. | **State:** updates a validated `thread_label` from structured Director output; never uses note prose as a label. | Off |
 
 #### Narrative direction — 5 questions before the Director
@@ -239,17 +242,17 @@ For example, Jev might return **Pacing control: tighten, confidence 0.82** and *
 | 30 | Emotional release | Five levels from holding tension to needing an immediate release. | **Guidance** | Off |
 | 31 | Foreshadowing | Plant a small future seed now? Yes/no. | **Guidance** | Off |
 | 32 | Callback | Would echoing an earlier detail land well now? Yes/no. | **Guidance** | Off |
-| 33 | Hook prioritization | Five levels of urgency for advancing the best open hook. | **Guidance:** does not name the hook. | Off |
-| 34 | Context compaction | Is older history repetitive enough to summarize? Yes/no. | **Guidance only:** no separate summarization step runs. The Jev state cap trims independently. | Off |
+| 33 | Hook prioritization | Five levels of urgency for advancing the best open hook. | **Guidance** | Off |
+| 34 | Context compaction | Is older history repetitive enough to summarize? Yes/no. | **Direct:** when confidently **yes**, compacts the Director's chat history window to the 6 most recent messages while keeping the latest player action intact. | Off |
 
 #### Calculated by LumiWorld — 2 records, not Jev questions
 
 | # | Decision | How it is calculated | Default |
 |---:|---|---|---|
-| 35 | Confidence escalation | Marks reported answers below their effective confidence floor. Missing answers use a fallback but are not themselves low-confidence escalations. | On |
-| 36 | Graceful degradation | Records a failed/unavailable Jev phase and lets the Director proceed without Jev's judgment. | On |
+| 35 | Confidence escalation | Marks reported answers below their effective confidence floor when enabled. Missing answers use a fallback but are not themselves low-confidence escalations. | On |
+| 36 | Graceful degradation | Records a failed/unavailable Jev phase when enabled and lets the Director proceed without Jev's judgment. | On |
 
-**Current limits to keep in mind:** The guidance entries influence the Director's prompt; they do not perform their named action in code. User-intent arbitration, claim extraction, and contradiction localization are recorded but not consumed. Time/clock and NPC entry/exit do not update saved state, because the state commit currently receives verification records rather than those pre-Director answers. The two calculated records are appended by code even if their switches are turned off. Fallback pickers appear only where their actions are implemented; an unsupported action saved by an older version resolves to the gate's default. These are implementation limits, not hidden Jev reasoning.
+**Note on presets and customization:** Use the **Quick presets** bar (**Core**, **Lite**, **Strict**, **Storyteller**) in the Jev view to apply a curated gate configuration in one click, then fine-tune any gate below. Computed gates (#35 and #36) now respect their enable switches cleanly.
 
 ### Setting it up and reading a turn
 
@@ -265,46 +268,29 @@ See [Lumiverse’s Decision connection setup](https://lumiverse.chat/guides/conn
 
 ### When the scene state advances
 
-The derived state is enabled by default in settings and is stored per chat under `chats/<chatId>/world.json`. The current drawer does not expose a separate World state switch. An update is staged during interception and committed only when Lumiverse reports that the matching visible generation ended successfully. Previews, stopped or errored generations, and superseded turns do not commit it. A confident Scene state tracking **no** prevents the other state classifications from rewriting fields; an accepted update may still advance the turn counter without changing a field.
+The per-chat **World State** ledger is enabled by default (`chats/<chatId>/world.json`), works both standalone (using structured `state_patch` output from the Director) and with Jev enabled, and is editable in the **World** tab.
 
-The stored state is intentionally small: turn count, location, danger, tension, characters, hooks, threads, relationships, and elapsed in-world minutes. **Its current update path is narrower than that list suggests**: see rows 26–29 above. It does not maintain a fully extracted world ledger from the conversation.
+- **Tracked fields:** location, danger (`0–5`), tension (`0–5`), elapsed in-world clock, present cast, story threads, open hooks, offscreen pressures, and named character relationships.
+- **Per-field locks:** lock location, tension, danger, clock, or present cast in the **World** tab so automatic updates never overwrite manual edits.
+- **Timeline-safe checkpoints:** commits are staged during interception and saved with a `(messageId, swipeId)` checkpoint only after `GENERATION_ENDED` succeeds. Swiping (`MESSAGE_SWIPED`), deleting messages (`MESSAGE_DELETED`), and forking a chat (`CHAT_FORKED`) automatically keep the ledger aligned with the active timeline.
+- **Director visibility:** when **Scene state ledger** is enabled under Director context, the active summary is fed back into the Director prompt alongside Jev's `scene_state`.
 
 The **strong Director target** is configured on the Director tab. When model routing says `strong`, LumiWorld uses that connection or model if set; with no strong target, both routes use the default Director target.
 
 ## The drawer
 
-LumiWorld adds one drawer tab, **LumiWorld**, with two views: **Director** and
-**Jev**. The title, the status line, and the switch in the header all follow
-whichever view you are on, so the master toggle always controls what is in front
-of you.
+LumiWorld adds one drawer tab, **LumiWorld** (with a built-in native **Guide**), containing three views: **Director**, **World**, and **Jev**. The title, status line, and header switch follow whichever view is active.
 
-The Jev tab carries a small marker so its state is readable without opening
-anything: muted when Jev is off, amber when it is on but blocked, green when it
-is active. The Director tab flags only the case that would block a generation.
+- **Director view:** Per-chat **This chat** card (one-shot note, chat notes, **Direct next reply** force toggle, scene summary strip), default & strong connections, reply types, context toggles (including **Scene state ledger**), **Prompt placement & cadence** (cache-friendly placement, depth, role, every-N-turns cadence, live progress pill toggle), global Director notes, **Recent Director turns** history viewer, and advanced request/template settings.
+- **World view:** Master World State toggle plus live editors and field locks for location, tension, danger, clock (`+15m`, `+1h`, `+1d`, reset), present cast, story threads, open hooks, offscreen pressures, relationships, and timeline checkpoint reset.
+- **Jev view:** Master Jev toggle, saved Decision connection & model discovery, independent Jev context switches, **Quick presets** (**Core**, **Lite**, **Strict**, **Storyteller**), the full 36-decision accordion, and **Last recorded Jev turn** diagnostics.
 
-### Director view
+### Command Palette shortcuts (`Cmd/Ctrl+K`)
 
-- **Enable Director:** the header switch. Turns automatic direction on or off.
-- **Connection and Model:** select the model that prepares the note.
-- **Test Director:** try the current draft settings and read the success or error feedback.
-- **Run before:** select which reply types trigger a Director call. Unchecking every type stops automatic Director calls.
-- **Include in context:** control the additional character, persona, and World Info context sent to the Director.
-- **Director notes:** expand to edit your private guidance.
-- **Advanced settings:** expand for response limits, history, retention, and prompt templates.
-- **Save status:** shown at the foot of both views. Edits save automatically; if saving fails, your draft stays in the open drawer and **Retry save** becomes available.
-
-### Jev view
-
-- **Enable Jev:** the header switch. Turns the decision layer on or off.
-- **Decision connection and Model:** choose a saved Decision connection, or use the user’s default. Leave the model blank for the connection’s saved model, choose a discovered model, or enter an exact ID manually.
-- **Test Jev:** test the selected connection and model with one fixed question. Manage API keys and endpoints in Lumiverse’s connection settings.
-- **Include in Jev state:** independently choose the Character, User persona, and Activated World Info summaries Jev may receive.
-- **Decisions:** the full gate list, grouped by category. See
-  [All 36 decisions](#all-36-decisions).
-- **Last recorded Jev turn:** what Jev decided most recently. See
-  [Setting it up and reading a turn](#setting-it-up-and-reading-a-turn).
-- **Advanced settings:** state cap, history messages, timeout, and the confidence
-  floor that applies to every gate.
+- **LumiWorld: Steer next reply (one-shot note)** — queue private guidance for the next reply in the active chat.
+- **LumiWorld: Direct next reply (force run)** — bypass cadence and Jev smart skipping for the next reply.
+- **LumiWorld: Toggle Director on/off** — toggle automatic Director calls globally.
+- **LumiWorld: Reset scene state for this chat** — clear the active chat's World State ledger and checkpoints.
 
 ## Settings reference
 
@@ -450,6 +436,13 @@ LumiWorld resolves everything against the user the host attributes to each gener
 A short directive can fit entirely inside its retained preview. Full turn traces can include story details and selected World Info content. Retained data is ordinary extension storage; “private” does not mean encrypted.
 
 ## Upgrading
+
+### Upgrading to 0.6
+
+- **Zero new permissions required:** v0.6 uses LumiWorld's existing permission set.
+- **Cache-friendly default placement:** injection placement now defaults to **Before last user message** to keep prefix KV caches warm and improve adherence. Switch to **Top of prompt (Legacy)** under **Prompt placement & cadence** if you prefer the v0.5 behavior.
+- **World State v2:** existing `chats/<chatId>/world.json` files migrate lazily to the checkpointed v2 schema on read. Existing global notes in `additionalNotes` remain under **Global Director notes**, while per-chat and one-shot notes are stored separately in `chats/<chatId>/notes.json`.
+- **Newly wired Jev gates:** `time_clock`, `npc_entry_exit`, `scene_state_diff` (now a true additive delta), `user_intent_arbitration`, `contradiction_localization`, `claim_extraction`, `context_compaction`, and computed-gate enable toggles now take effect in code.
 
 ### Moving to Decision connections
 

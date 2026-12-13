@@ -1,15 +1,13 @@
 /**
- * Derived scene state, persisted per chat.
+ * Derived scene state, persisted per chat with timeline checkpoints.
  *
- * This is what makes the world model trustworthy enough for the Director to build
- * on: each turn Jev classifies what changed, and the next turn's gate state and
- * Director context include that accumulated state instead of re-deriving it.
- *
- * The schema is deliberately flat with room to grow. `relationships` and
- * `foreshadowing` are carried through but have no v0.5 UI.
+ * Works standalone with structured Director `state_patch` output and is
+ * supercharged by Jev's typed classifications when Jev is enabled.
+ * Checkpoints keyed by `(messageId, swipeId)` keep the ledger aligned across
+ * swipes, message deletions, and chat forks.
  */
 
-import { DEFAULT_JEV_SETTINGS, type JevGateRecord } from "./shared";
+import { DEFAULT_JEV_SETTINGS, type DirectorStatePatch, type JevGateRecord } from "./shared";
 
 export interface SceneHook {
   id: string;
@@ -26,12 +24,22 @@ export interface SceneThread {
   lastAdvanced: number;
 }
 
+export interface ScenePressure {
+  id: string;
+  label: string;
+  status: "active" | "resolved";
+  lastAdvanced: number;
+}
+
 export interface SceneRelationship {
   character: string;
-  /** Signed stance delta accumulated from `relationship_deltas`. */
+  /** Signed stance delta accumulated from Director patches or `relationship_deltas`. */
   stance: number;
   updatedTurn: number;
 }
+
+export type WorldStateLockKey = "location" | "danger" | "tension" | "characters" | "clockMinutes";
+export type WorldStateLocks = Partial<Record<WorldStateLockKey, boolean>>;
 
 export interface WorldState {
   version: number;
@@ -45,18 +53,59 @@ export interface WorldState {
   characters: string[];
   hooks: SceneHook[];
   threads: SceneThread[];
+  offscreenPressures: ScenePressure[];
   relationships: SceneRelationship[];
-  /** In-world minutes elapsed, accumulated from `time_clock`. */
+  /** In-world minutes elapsed. */
   clockMinutes: number;
+  lockedFields: WorldStateLocks;
   updatedAt: number;
 }
 
-export const WORLD_STATE_VERSION = 1;
+export interface WorldStateCheckpoint {
+  messageId: string;
+  swipeId: number;
+  parentMessageId: string | null;
+  state: WorldState;
+  committedAt: number;
+}
+
+export interface WorldStateDocument {
+  version: 2;
+  state: WorldState;
+  checkpoints: WorldStateCheckpoint[];
+}
+
+export interface WorldStateManualEdit {
+  location?: string | null;
+  danger?: number;
+  tension?: number;
+  clockMinutes?: number;
+  clockAdvanceMinutes?: number;
+  addCharacter?: string;
+  removeCharacter?: string;
+  addThread?: string;
+  setThreadStatus?: { id: string; status: SceneThread["status"] };
+  removeThread?: string;
+  addHook?: string;
+  toggleHookStale?: string;
+  removeHook?: string;
+  addPressure?: string;
+  setPressureStatus?: { id: string; status: ScenePressure["status"] };
+  removePressure?: string;
+  setRelationship?: { character: string; stance: number; delta?: number };
+  removeRelationship?: string;
+  toggleLock?: { field: WorldStateLockKey; locked: boolean };
+}
+
+export const WORLD_STATE_VERSION = 2;
 const MAX_HOOKS = 12;
 const MAX_THREADS = 12;
+const MAX_PRESSURES = 8;
 const MAX_CHARACTERS = 16;
 const MAX_RELATIONSHIPS = 16;
+const MAX_CHECKPOINTS = 40;
 const MAX_LABEL_CHARS = 160;
+const LOCK_KEYS: readonly WorldStateLockKey[] = ["location", "danger", "tension", "characters", "clockMinutes"];
 
 export function defaultWorldState(): WorldState {
   return {
@@ -68,9 +117,19 @@ export function defaultWorldState(): WorldState {
     characters: [],
     hooks: [],
     threads: [],
+    offscreenPressures: [],
     relationships: [],
     clockMinutes: 0,
+    lockedFields: {},
     updatedAt: 0,
+  };
+}
+
+export function defaultWorldStateDocument(): WorldStateDocument {
+  return {
+    version: 2,
+    state: defaultWorldState(),
+    checkpoints: [],
   };
 }
 
@@ -81,7 +140,7 @@ function asRecord(value: unknown): Record<string, unknown> {
 function clampLevel(value: unknown, fallback: number): number {
   const n = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(n)) return fallback;
-  return Math.min(5, Math.max(0, n));
+  return Math.min(5, Math.max(0, Math.round(n)));
 }
 
 function cleanLabel(value: unknown): string {
@@ -101,6 +160,11 @@ export function validateThreadLabel(value: unknown): string | null {
   const label = value.replace(/\s+/g, " ").trim();
   if (label.length < 3 || label.length > 80 || /[.!?;\n]/.test(label) || DIRECTIVE_PREFIX.test(label)) return null;
   return label;
+}
+
+function slugId(prefix: string, label: string): string {
+  const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
+  return `${prefix}-${slug || "item"}`;
 }
 
 function normalizeStringList(value: unknown, limit: number): string[] {
@@ -155,6 +219,25 @@ function normalizeThreads(value: unknown): SceneThread[] {
   return out;
 }
 
+function normalizePressures(value: unknown): ScenePressure[] {
+  if (!Array.isArray(value)) return [];
+  const out: ScenePressure[] = [];
+  for (const item of value) {
+    const obj = asRecord(item);
+    const label = cleanLabel(obj.label);
+    if (!label) continue;
+    const status = cleanLabel(obj.status) === "resolved" ? "resolved" : "active";
+    out.push({
+      id: cleanLabel(obj.id) || `pressure-${out.length + 1}`,
+      label,
+      status,
+      lastAdvanced: Number.isFinite(Number(obj.lastAdvanced)) ? Number(obj.lastAdvanced) : 0,
+    });
+    if (out.length >= MAX_PRESSURES) break;
+  }
+  return out;
+}
+
 function normalizeRelationships(value: unknown): SceneRelationship[] {
   if (!Array.isArray(value)) return [];
   const out: SceneRelationship[] = [];
@@ -165,7 +248,7 @@ function normalizeRelationships(value: unknown): SceneRelationship[] {
     const stance = Number(obj.stance);
     out.push({
       character,
-      stance: Number.isFinite(stance) ? Math.min(10, Math.max(-10, stance)) : 0,
+      stance: Number.isFinite(stance) ? Math.min(10, Math.max(-10, Math.round(stance))) : 0,
       updatedTurn: Number.isFinite(Number(obj.updatedTurn)) ? Number(obj.updatedTurn) : 0,
     });
     if (out.length >= MAX_RELATIONSHIPS) break;
@@ -173,10 +256,23 @@ function normalizeRelationships(value: unknown): SceneRelationship[] {
   return out;
 }
 
+function normalizeLocks(value: unknown): WorldStateLocks {
+  const obj = asRecord(value);
+  const locks: WorldStateLocks = {};
+  for (const key of LOCK_KEYS) {
+    if (obj[key] === true) locks[key] = true;
+  }
+  return locks;
+}
+
 /** Never throws: an unreadable or corrupt file degrades to the default state. */
 export function normalizeWorldState(value: unknown): WorldState {
   const obj = asRecord(value);
   if (Object.keys(obj).length === 0) return defaultWorldState();
+  // Unwrap v2 document envelope if passed directly to normalizeWorldState.
+  if (obj.state && typeof obj.state === "object" && !Array.isArray(obj.state) && "checkpoints" in obj) {
+    return normalizeWorldState(obj.state);
+  }
   const location = cleanLabel(obj.location);
   return {
     version: WORLD_STATE_VERSION,
@@ -187,9 +283,49 @@ export function normalizeWorldState(value: unknown): WorldState {
     characters: normalizeStringList(obj.characters, MAX_CHARACTERS),
     hooks: normalizeHooks(obj.hooks),
     threads: normalizeThreads(obj.threads),
+    offscreenPressures: normalizePressures(obj.offscreenPressures),
     relationships: normalizeRelationships(obj.relationships),
     clockMinutes: Number.isFinite(Number(obj.clockMinutes)) ? Math.max(0, Math.floor(Number(obj.clockMinutes))) : 0,
+    lockedFields: normalizeLocks(obj.lockedFields),
     updatedAt: Number.isFinite(Number(obj.updatedAt)) ? Number(obj.updatedAt) : 0,
+  };
+}
+
+function normalizeCheckpoints(value: unknown): WorldStateCheckpoint[] {
+  if (!Array.isArray(value)) return [];
+  const out: WorldStateCheckpoint[] = [];
+  for (const item of value) {
+    const obj = asRecord(item);
+    const messageId = cleanLabel(obj.messageId);
+    if (!messageId) continue;
+    const swipeId = Number.isFinite(Number(obj.swipeId)) ? Math.max(0, Math.floor(Number(obj.swipeId))) : 0;
+    const parentMessageId = cleanLabel(obj.parentMessageId) || null;
+    out.push({
+      messageId,
+      swipeId,
+      parentMessageId,
+      state: normalizeWorldState(obj.state),
+      committedAt: Number.isFinite(Number(obj.committedAt)) ? Number(obj.committedAt) : 0,
+    });
+  }
+  return out.slice(-MAX_CHECKPOINTS);
+}
+
+/** Transparently loads both v1 flat `WorldState` files and v2 checkpointed documents. */
+export function normalizeWorldStateDocument(value: unknown): WorldStateDocument {
+  const obj = asRecord(value);
+  if (Object.keys(obj).length === 0) return defaultWorldStateDocument();
+  if (obj.state && typeof obj.state === "object" && !Array.isArray(obj.state)) {
+    return {
+      version: 2,
+      state: normalizeWorldState(obj.state),
+      checkpoints: normalizeCheckpoints(obj.checkpoints),
+    };
+  }
+  return {
+    version: 2,
+    state: normalizeWorldState(obj),
+    checkpoints: [],
   };
 }
 
@@ -207,39 +343,89 @@ export interface WorldStatePatch {
   danger?: number;
   tension?: number;
   characters?: string[];
+  charactersAdd?: string[];
+  charactersRemove?: string[];
   hook?: { label: string; stale?: boolean };
+  hookResolve?: string;
   thread?: { label: string; status: SceneThread["status"] };
+  pressure?: { label: string; status: ScenePressure["status"] };
   relationship?: { character: string; stance: number };
   clockAdvanceMinutes?: number;
 }
 
 export function applyWorldStatePatch(state: WorldState, patch: WorldStatePatch, turn: number): WorldState {
-  const next: WorldState = { ...state, turn, updatedAt: Date.now() };
-  if (patch.location !== undefined) next.location = cleanLabel(patch.location) || null;
-  if (patch.danger !== undefined) next.danger = clampLevel(patch.danger, next.danger);
-  if (patch.tension !== undefined) next.tension = clampLevel(patch.tension, next.tension);
-  if (patch.characters !== undefined) next.characters = normalizeStringList(patch.characters, MAX_CHARACTERS);
-  if (patch.clockAdvanceMinutes) next.clockMinutes = Math.max(0, next.clockMinutes + Math.floor(patch.clockAdvanceMinutes));
+  const locks = state.lockedFields ?? {};
+  const next: WorldState = {
+    ...state,
+    characters: [...state.characters],
+    hooks: [...state.hooks],
+    threads: [...state.threads],
+    offscreenPressures: [...state.offscreenPressures],
+    relationships: [...state.relationships],
+    lockedFields: { ...locks },
+    turn,
+    updatedAt: Date.now(),
+  };
+
+  if (patch.location !== undefined && !locks.location) next.location = cleanLabel(patch.location) || null;
+  if (patch.danger !== undefined && !locks.danger) next.danger = clampLevel(patch.danger, next.danger);
+  if (patch.tension !== undefined && !locks.tension) next.tension = clampLevel(patch.tension, next.tension);
+  if (!locks.characters) {
+    if (patch.characters !== undefined) {
+      next.characters = normalizeStringList(patch.characters, MAX_CHARACTERS);
+    }
+    if (patch.charactersAdd?.length) {
+      next.characters = normalizeStringList([...next.characters, ...patch.charactersAdd], MAX_CHARACTERS);
+    }
+    if (patch.charactersRemove?.length) {
+      const removed = new Set(patch.charactersRemove.map((name) => cleanLabel(name).toLowerCase()).filter(Boolean));
+      next.characters = next.characters.filter((name) => !removed.has(name.toLowerCase()));
+    }
+  }
+  if (patch.clockAdvanceMinutes && !locks.clockMinutes) {
+    next.clockMinutes = Math.max(0, next.clockMinutes + Math.floor(patch.clockAdvanceMinutes));
+  }
   if (patch.hook) {
     const label = cleanLabel(patch.hook.label);
     if (label) {
       next.hooks = upsertByLabel(next.hooks, {
-        id: `hook-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}`,
+        id: slugId("hook", label),
         label,
         lastAdvanced: turn,
         stale: patch.hook.stale === true,
       }, MAX_HOOKS);
     }
   }
+  if (patch.hookResolve) {
+    const target = cleanLabel(patch.hookResolve).toLowerCase();
+    if (target) {
+      next.hooks = next.hooks.map((hook) =>
+        hook.label.toLowerCase() === target || hook.label.toLowerCase().includes(target)
+          ? { ...hook, stale: true, lastAdvanced: turn }
+          : hook,
+      );
+    }
+  }
   if (patch.thread) {
     const label = cleanLabel(patch.thread.label);
     if (label) {
       next.threads = upsertByLabel(next.threads, {
-        id: `thread-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}`,
+        id: slugId("thread", label),
         label,
         status: patch.thread.status,
         lastAdvanced: turn,
       }, MAX_THREADS);
+    }
+  }
+  if (patch.pressure) {
+    const label = cleanLabel(patch.pressure.label);
+    if (label) {
+      next.offscreenPressures = upsertByLabel(next.offscreenPressures, {
+        id: slugId("pressure", label),
+        label,
+        status: patch.pressure.status,
+        lastAdvanced: turn,
+      }, MAX_PRESSURES);
     }
   }
   if (patch.relationship) {
@@ -248,8 +434,8 @@ export function applyWorldStatePatch(state: WorldState, patch: WorldStatePatch, 
       const index = next.relationships.findIndex((item) => item.character.toLowerCase() === character.toLowerCase());
       const existing = index === -1 ? { character, stance: 0, updatedTurn: turn } : next.relationships[index]!;
       const updated: SceneRelationship = {
-        character,
-        stance: Math.min(10, Math.max(-10, existing.stance + patch.relationship.stance)),
+        character: existing.character,
+        stance: Math.min(10, Math.max(-10, Math.round(existing.stance + patch.relationship.stance))),
         updatedTurn: turn,
       };
       const list = [...next.relationships];
@@ -261,8 +447,130 @@ export function applyWorldStatePatch(state: WorldState, patch: WorldStatePatch, 
   return next;
 }
 
+/** Applies a direct user edit from the World tab (bypasses automatic locks). */
+export function applyManualWorldStateEdit(state: WorldState, edit: WorldStateManualEdit): WorldState {
+  const next: WorldState = {
+    ...state,
+    characters: [...state.characters],
+    hooks: [...state.hooks],
+    threads: [...state.threads],
+    offscreenPressures: [...state.offscreenPressures],
+    relationships: [...state.relationships],
+    lockedFields: { ...state.lockedFields },
+    updatedAt: Date.now(),
+  };
+
+  if (edit.location !== undefined) next.location = cleanLabel(edit.location) || null;
+  if (edit.danger !== undefined) next.danger = clampLevel(edit.danger, next.danger);
+  if (edit.tension !== undefined) next.tension = clampLevel(edit.tension, next.tension);
+  if (edit.clockMinutes !== undefined && Number.isFinite(Number(edit.clockMinutes))) {
+    next.clockMinutes = Math.max(0, Math.floor(Number(edit.clockMinutes)));
+  }
+  if (edit.clockAdvanceMinutes && Number.isFinite(Number(edit.clockAdvanceMinutes))) {
+    next.clockMinutes = Math.max(0, next.clockMinutes + Math.floor(Number(edit.clockAdvanceMinutes)));
+  }
+  if (edit.addCharacter) {
+    const name = cleanLabel(edit.addCharacter);
+    if (name) next.characters = normalizeStringList([...next.characters, name], MAX_CHARACTERS);
+  }
+  if (edit.removeCharacter) {
+    const target = cleanLabel(edit.removeCharacter).toLowerCase();
+    next.characters = next.characters.filter((item) => item.toLowerCase() !== target);
+  }
+  if (edit.addThread) {
+    const label = cleanLabel(edit.addThread);
+    if (label) {
+      next.threads = upsertByLabel(next.threads, {
+        id: slugId("thread", label),
+        label,
+        status: "open",
+        lastAdvanced: next.turn,
+      }, MAX_THREADS);
+    }
+  }
+  if (edit.setThreadStatus) {
+    const { id, status } = edit.setThreadStatus;
+    if (["open", "resolved", "dormant", "abandoned"].includes(status)) {
+      next.threads = next.threads.map((thread) =>
+        thread.id === id ? { ...thread, status, lastAdvanced: next.turn } : thread,
+      );
+    }
+  }
+  if (edit.removeThread) {
+    next.threads = next.threads.filter((thread) => thread.id !== edit.removeThread);
+  }
+  if (edit.addHook) {
+    const label = cleanLabel(edit.addHook);
+    if (label) {
+      next.hooks = upsertByLabel(next.hooks, {
+        id: slugId("hook", label),
+        label,
+        lastAdvanced: next.turn,
+        stale: false,
+      }, MAX_HOOKS);
+    }
+  }
+  if (edit.toggleHookStale) {
+    next.hooks = next.hooks.map((hook) =>
+      hook.id === edit.toggleHookStale ? { ...hook, stale: !hook.stale, lastAdvanced: next.turn } : hook,
+    );
+  }
+  if (edit.removeHook) {
+    next.hooks = next.hooks.filter((hook) => hook.id !== edit.removeHook);
+  }
+  if (edit.addPressure) {
+    const label = cleanLabel(edit.addPressure);
+    if (label) {
+      next.offscreenPressures = upsertByLabel(next.offscreenPressures, {
+        id: slugId("pressure", label),
+        label,
+        status: "active",
+        lastAdvanced: next.turn,
+      }, MAX_PRESSURES);
+    }
+  }
+  if (edit.setPressureStatus) {
+    const { id, status } = edit.setPressureStatus;
+    if (status === "active" || status === "resolved") {
+      next.offscreenPressures = next.offscreenPressures.map((pressure) =>
+        pressure.id === id ? { ...pressure, status, lastAdvanced: next.turn } : pressure,
+      );
+    }
+  }
+  if (edit.removePressure) {
+    next.offscreenPressures = next.offscreenPressures.filter((pressure) => pressure.id !== edit.removePressure);
+  }
+  if (edit.setRelationship) {
+    const character = cleanLabel(edit.setRelationship.character);
+    if (character) {
+      const index = next.relationships.findIndex((item) => item.character.toLowerCase() === character.toLowerCase());
+      const baseStance = index === -1 ? 0 : next.relationships[index]!.stance;
+      const targetStance = typeof edit.setRelationship.delta === "number" && Number.isFinite(edit.setRelationship.delta)
+        ? baseStance + edit.setRelationship.delta
+        : edit.setRelationship.stance;
+      const updated: SceneRelationship = {
+        character: index === -1 ? character : next.relationships[index]!.character,
+        stance: Math.min(10, Math.max(-10, Math.round(Number.isFinite(targetStance) ? targetStance : baseStance))),
+        updatedTurn: next.turn,
+      };
+      if (index === -1) next.relationships = [...next.relationships, updated].slice(-MAX_RELATIONSHIPS);
+      else next.relationships[index] = updated;
+    }
+  }
+  if (edit.removeRelationship) {
+    const target = cleanLabel(edit.removeRelationship).toLowerCase();
+    next.relationships = next.relationships.filter((item) => item.character.toLowerCase() !== target);
+  }
+  if (edit.toggleLock && LOCK_KEYS.includes(edit.toggleLock.field)) {
+    if (edit.toggleLock.locked) next.lockedFields[edit.toggleLock.field] = true;
+    else delete next.lockedFields[edit.toggleLock.field];
+  }
+
+  return next;
+}
+
 /* ------------------------------------------------------------------ *
- * Committing gate decisions
+ * Committing gate decisions & Director state patches
  * ------------------------------------------------------------------ */
 
 function readChoice(records: JevGateRecord[], gateId: string): string | null {
@@ -277,6 +585,12 @@ function readNumber(records: JevGateRecord[], gateId: string): number | null {
   return record.value;
 }
 
+function readBoolean(records: JevGateRecord[], gateId: string): boolean | null {
+  const record = records.find((entry) => entry.gateId === gateId);
+  if (!record || record.usedFallback || typeof record.value !== "boolean") return null;
+  return record.value;
+}
+
 const CLOCK_MINUTES: Record<string, number> = { none: 0, minutes: 5, hours: 120, day: 1440 };
 
 /** The `thread_lifecycle` gate vocabulary mapped onto the persisted thread status. */
@@ -287,36 +601,111 @@ const THREAD_STATUS: Record<string, SceneThread["status"]> = {
   abandoned: "abandoned",
 };
 
+export interface CommitWorldStateExtras {
+  gateRecords?: JevGateRecord[];
+  directorPatch?: DirectorStatePatch | null;
+  activeCharacterName?: string | null;
+  jevUsed?: boolean;
+}
+
 /**
- * Maps verification-phase decisions onto the persisted scene state.
+ * Merges Jev decisions (both pre-Director gate records and post-Director verify
+ * records) and optional structured Director `state_patch` output into the
+ * persisted scene state.
  *
- * Gates that did not answer, or whose answer was escalated to a fallback, are
- * ignored: an unconfident classification must not silently rewrite the world model.
+ * Works standalone when Jev is disabled (`jevUsed === false`) as well as when
+ * Jev is active. Respects `state.lockedFields`.
  */
-export function commitWorldState(state: WorldState, records: JevGateRecord[], threadLabel: string | null): WorldState {
+export function commitWorldState(
+  state: WorldState,
+  records: JevGateRecord[],
+  threadLabel: string | null,
+  extras: CommitWorldStateExtras = {},
+): WorldState {
   const turn = state.turn + 1;
   const patch: WorldStatePatch = {};
+  const allRecords = extras.gateRecords?.length ? [...extras.gateRecords, ...records] : records;
+  const directorPatch = extras.directorPatch ?? null;
+  const jevUsed = extras.jevUsed ?? allRecords.length > 0;
 
-  const sceneChanged = records.find((record) => record.gateId === "scene_state_tracking");
-  const tensionDelta = readNumber(records, "scene_state_diff");
-  const relationshipDelta = readNumber(records, "relationship_deltas");
+  const sceneChanged = allRecords.find((record) => record.gateId === "scene_state_tracking");
+  const claimExtracted = readBoolean(allRecords, "claim_extraction");
+  const tensionScore = readNumber(allRecords, "scene_state_diff");
+  const relationshipScore = readNumber(allRecords, "relationship_deltas");
+  const clockChoice = readChoice(allRecords, "time_clock");
+  const npcEntryChoice = readChoice(allRecords, "npc_entry_exit");
+  const lifecycle = readChoice(allRecords, "thread_lifecycle");
 
-  const shouldUpdate = sceneChanged
-    ? sceneChanged.value === true && !sceneChanged.usedFallback
-    : tensionDelta !== null || relationshipDelta !== null;
+  const allowStateUpdate = !jevUsed
+    ? Boolean(directorPatch || validateThreadLabel(threadLabel))
+    : sceneChanged
+      ? sceneChanged.value === true && !sceneChanged.usedFallback
+      : Boolean(
+        tensionScore !== null ||
+        relationshipScore !== null ||
+        clockChoice ||
+        npcEntryChoice ||
+        lifecycle ||
+        directorPatch,
+      );
 
-  if (shouldUpdate) {
-    if (tensionDelta !== null) patch.tension = tensionDelta;
-    if (relationshipDelta !== null) patch.relationship = { character: "scene", stance: Math.round(relationshipDelta - 2) };
-    const clock = readChoice(records, "time_clock");
-    if (clock) patch.clockAdvanceMinutes = CLOCK_MINUTES[clock] ?? 0;
-    const entry = readChoice(records, "npc_entry_exit");
-    if (entry === "enter_new") patch.hook = { label: "A new character has entered the scene", stale: false };
-    const lifecycle = readChoice(records, "thread_lifecycle");
-    const status = lifecycle ? THREAD_STATUS[lifecycle] : undefined;
+  // When claim_extraction is enabled and confidently returns false ("purely
+  // atmospheric, commits nothing"), withhold speculative concrete mutations.
+  const allowConcreteClaims = claimExtracted !== false;
+
+  if (allowStateUpdate) {
+    if (directorPatch && allowConcreteClaims) {
+      if (directorPatch.location !== undefined) patch.location = directorPatch.location;
+      if (directorPatch.dangerDelta) patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
+      if (directorPatch.charactersAdd?.length) patch.charactersAdd = directorPatch.charactersAdd;
+      if (directorPatch.charactersRemove?.length) patch.charactersRemove = directorPatch.charactersRemove;
+      if (directorPatch.hookAdd) patch.hook = { label: directorPatch.hookAdd, stale: false };
+      if (directorPatch.hookResolve) patch.hookResolve = directorPatch.hookResolve;
+      if (directorPatch.pressureAdd) patch.pressure = { label: directorPatch.pressureAdd, status: "active" };
+      if (directorPatch.pressureResolve) patch.pressure = { label: directorPatch.pressureResolve, status: "resolved" };
+      if (directorPatch.clockAdvanceMinutes) patch.clockAdvanceMinutes = directorPatch.clockAdvanceMinutes;
+      if (directorPatch.relationshipDelta) {
+        patch.relationship = {
+          character: directorPatch.relationshipDelta.character,
+          stance: directorPatch.relationshipDelta.delta,
+        };
+      }
+    }
+
+    // Apply tension as a true additive delta (Jev 0..4 score centered at 2, or Director delta).
+    if (tensionScore !== null) {
+      const delta = Math.round(tensionScore - 2);
+      if (delta !== 0) patch.tension = clampLevel(state.tension + delta, state.tension);
+    } else if (directorPatch?.tensionDelta) {
+      patch.tension = clampLevel(state.tension + directorPatch.tensionDelta, state.tension);
+    }
+
+    // Apply Jev relationship delta to a named NPC when known (Director patch or active character).
+    if (relationshipScore !== null && !patch.relationship) {
+      const delta = Math.round(relationshipScore - 2);
+      if (delta !== 0) {
+        const target = cleanLabel(extras.activeCharacterName) || "scene";
+        patch.relationship = { character: target, stance: delta };
+      }
+    }
+
+    // Apply pre-Director `time_clock` when Director did not specify an exact minute advance.
+    if (clockChoice && !patch.clockAdvanceMinutes) {
+      const minutes = CLOCK_MINUTES[clockChoice] ?? 0;
+      if (minutes > 0) patch.clockAdvanceMinutes = minutes;
+    }
+
+    // Apply pre-Director `npc_entry_exit` hook only if concrete claims are permitted and no hook was already set.
+    if (allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
+      patch.hook = { label: "A new character has entered the scene", stale: false };
+    }
+
     const label = validateThreadLabel(threadLabel);
-    if (status && label && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
-      patch.thread = { label, status };
+    if (label && allowConcreteClaims) {
+      const status = lifecycle ? THREAD_STATUS[lifecycle] : (!jevUsed ? "open" : undefined);
+      if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
+        patch.thread = { label, status };
+      }
     }
   }
 
@@ -326,9 +715,145 @@ export function commitWorldState(state: WorldState, records: JevGateRecord[], th
   return applyWorldStatePatch(state, patch, turn);
 }
 
+/* ------------------------------------------------------------------ *
+ * Timeline checkpoint management (swipes, deletes, chat forks)
+ * ------------------------------------------------------------------ */
+
+/**
+ * Chooses the WorldState baseline for an incoming generation.
+ * For swipes and regenerations targeting an existing message, rolls back to the
+ * checkpoint immediately preceding that message so we never stack updates from
+ * the rejected swipe.
+ */
+export function resolveBaselineForGeneration(
+  doc: WorldStateDocument,
+  options: { generationType: string; excludeMessageId?: string | null },
+): WorldState {
+  const { generationType, excludeMessageId } = options;
+  if ((generationType === "swipe" || generationType === "regenerate") && excludeMessageId && doc.checkpoints.length > 0) {
+    const firstMatch = doc.checkpoints.findIndex((cp) => cp.messageId === excludeMessageId);
+    if (firstMatch > 0) return normalizeWorldState(doc.checkpoints[firstMatch - 1]!.state);
+    if (firstMatch === 0) return defaultWorldState();
+  }
+  return doc.state;
+}
+
+export function recordWorldStateCheckpoint(
+  doc: WorldStateDocument,
+  checkpoint: WorldStateCheckpoint,
+): WorldStateDocument {
+  const filtered = doc.checkpoints.filter(
+    (entry) => !(entry.messageId === checkpoint.messageId && entry.swipeId === checkpoint.swipeId),
+  );
+  const checkpoints = [...filtered, checkpoint].slice(-MAX_CHECKPOINTS);
+  return {
+    version: 2,
+    state: checkpoint.state,
+    checkpoints,
+  };
+}
+
+export function syncWorldStateForSwipe(
+  doc: WorldStateDocument,
+  messageId: string,
+  swipeId: number,
+  action: "added" | "updated" | "deleted" | "navigated",
+  activeSwipeId = swipeId,
+): WorldStateDocument {
+  if (!messageId) return doc;
+  let checkpoints = [...doc.checkpoints];
+  if (action === "deleted") {
+    checkpoints = checkpoints
+      .filter((entry) => !(entry.messageId === messageId && entry.swipeId === swipeId))
+      .map((entry) =>
+        entry.messageId === messageId && entry.swipeId > swipeId
+          ? { ...entry, swipeId: entry.swipeId - 1 }
+          : entry,
+      );
+  }
+  const exact = checkpoints.find((entry) => entry.messageId === messageId && entry.swipeId === activeSwipeId);
+  if (exact) {
+    return { version: 2, state: normalizeWorldState(exact.state), checkpoints };
+  }
+  if (action === "navigated" || action === "deleted") {
+    const firstForMsg = checkpoints.findIndex((entry) => entry.messageId === messageId);
+    if (firstForMsg > 0) {
+      return { version: 2, state: normalizeWorldState(checkpoints[firstForMsg - 1]!.state), checkpoints };
+    }
+    if (firstForMsg === 0) {
+      return { version: 2, state: defaultWorldState(), checkpoints };
+    }
+  }
+  return { version: 2, state: doc.state, checkpoints };
+}
+
+export function rollbackWorldStateForDeletedMessages(
+  doc: WorldStateDocument,
+  deletedMessageIds: readonly string[],
+): WorldStateDocument {
+  const deleted = new Set(deletedMessageIds.filter(Boolean));
+  if (deleted.size === 0 || doc.checkpoints.length === 0) return doc;
+  const hadMatch = doc.checkpoints.some((entry) => deleted.has(entry.messageId));
+  if (!hadMatch) return doc;
+  const remaining = doc.checkpoints.filter((entry) => !deleted.has(entry.messageId));
+  const latest = remaining.at(-1);
+  return {
+    version: 2,
+    state: latest ? normalizeWorldState(latest.state) : defaultWorldState(),
+    checkpoints: remaining,
+  };
+}
+
+export function forkWorldStateDocument(
+  doc: WorldStateDocument,
+  forkedAtMessageId?: string | null,
+): WorldStateDocument {
+  if (!forkedAtMessageId || doc.checkpoints.length === 0) {
+    return {
+      version: 2,
+      state: normalizeWorldState(doc.state),
+      checkpoints: doc.checkpoints.map((cp) => ({ ...cp, state: normalizeWorldState(cp.state) })),
+    };
+  }
+  let cutoff = -1;
+  for (let i = doc.checkpoints.length - 1; i >= 0; i -= 1) {
+    if (doc.checkpoints[i]!.messageId === forkedAtMessageId) {
+      cutoff = i;
+      break;
+    }
+  }
+  if (cutoff === -1) {
+    return {
+      version: 2,
+      state: normalizeWorldState(doc.state),
+      checkpoints: doc.checkpoints.map((cp) => ({ ...cp, state: normalizeWorldState(cp.state) })),
+    };
+  }
+  const trimmed = doc.checkpoints.slice(0, cutoff + 1).map((cp) => ({ ...cp, state: normalizeWorldState(cp.state) }));
+  return {
+    version: 2,
+    state: normalizeWorldState(trimmed[trimmed.length - 1]!.state),
+    checkpoints: trimmed,
+  };
+}
+
+/** Formats elapsed minutes for UI labels (e.g. `1h 30m`, `2d 3h`). */
+export function formatClockMinutes(minutes: number): string {
+  const total = Math.max(0, Math.floor(minutes));
+  if (total < 60) return `${total}m`;
+  const days = Math.floor(total / 1440);
+  const hours = Math.floor((total % 1440) / 60);
+  const mins = total % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (mins > 0) parts.push(`${mins}m`);
+  return parts.join(" ");
+}
+
 /**
  * Projects the persisted state into the compact string embedded in the Jev
- * `scene_state` field and appended to the Director context.
+ * `scene_state` field and the Director's labeled Scene State block.
  */
 export function projectWorldState(state: WorldState): string {
   const lines: string[] = [];
@@ -338,6 +863,10 @@ export function projectWorldState(state: WorldState): string {
   const openThreads = state.threads.filter((thread) => thread.status === "open" || thread.status === "dormant");
   if (openThreads.length) {
     lines.push(`Open threads: ${openThreads.map((thread) => `${thread.label} (${thread.status})`).join("; ")}`);
+  }
+  const activePressures = state.offscreenPressures.filter((pressure) => pressure.status === "active");
+  if (activePressures.length) {
+    lines.push(`Offscreen pressures: ${activePressures.map((pressure) => pressure.label).join("; ")}`);
   }
   const activeHooks = state.hooks.filter((hook) => !hook.stale);
   if (activeHooks.length) lines.push(`Open hooks: ${activeHooks.map((hook) => hook.label).join("; ")}`);
@@ -365,19 +894,43 @@ export interface WorldStateStore {
   setJson(path: string, value: unknown, options: { indent?: number; userId?: string }): Promise<void>;
 }
 
+export async function loadWorldStateDocument(
+  storage: WorldStateStore | null | undefined,
+  chatId: string,
+  userId?: string | null,
+  enabled = DEFAULT_JEV_SETTINGS.worldStateEnabled,
+): Promise<WorldStateDocument> {
+  if (!enabled || !chatId || !storage?.getJson) return defaultWorldStateDocument();
+  try {
+    const stored = await storage.getJson(worldStatePath(chatId), { fallback: {}, userId: userId ?? undefined });
+    return normalizeWorldStateDocument(stored);
+  } catch {
+    return defaultWorldStateDocument();
+  }
+}
+
+export async function saveWorldStateDocument(
+  storage: WorldStateStore | null | undefined,
+  chatId: string,
+  doc: WorldStateDocument,
+  userId?: string | null,
+): Promise<void> {
+  if (!chatId || !storage?.setJson) return;
+  try {
+    await storage.setJson(worldStatePath(chatId), doc, { indent: 2, userId: userId ?? undefined });
+  } catch {
+    // World state is an optimization; losing it must never break a generation.
+  }
+}
+
 export async function loadWorldState(
   storage: WorldStateStore | null | undefined,
   chatId: string,
   userId?: string | null,
   enabled = DEFAULT_JEV_SETTINGS.worldStateEnabled,
 ): Promise<WorldState> {
-  if (!enabled || !chatId || !storage?.getJson) return defaultWorldState();
-  try {
-    const stored = await storage.getJson(worldStatePath(chatId), { fallback: {}, userId: userId ?? undefined });
-    return normalizeWorldState(stored);
-  } catch {
-    return defaultWorldState();
-  }
+  const doc = await loadWorldStateDocument(storage, chatId, userId, enabled);
+  return doc.state;
 }
 
 export async function saveWorldState(
@@ -388,7 +941,8 @@ export async function saveWorldState(
 ): Promise<void> {
   if (!chatId || !storage?.setJson) return;
   try {
-    await storage.setJson(worldStatePath(chatId), state, { indent: 2, userId: userId ?? undefined });
+    const existing = await loadWorldStateDocument(storage, chatId, userId, true);
+    await saveWorldStateDocument(storage, chatId, { ...existing, state }, userId);
   } catch {
     // World state is an optimization; losing it must never break a generation.
   }

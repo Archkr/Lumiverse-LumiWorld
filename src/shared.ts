@@ -12,10 +12,63 @@ export const VISIBLE_GENERATION_TYPES = [
 export type LumiWorldGenerationType = (typeof VISIBLE_GENERATION_TYPES)[number];
 export type MessageRole = "system" | "user" | "assistant";
 
+export const INJECTION_POSITIONS = [
+  "before_last_user",
+  "after_chat_history",
+  "depth",
+  "top",
+] as const;
+export type InjectionPosition = (typeof INJECTION_POSITIONS)[number];
+
+export const INJECTION_ROLES = ["system", "user"] as const;
+export type InjectionRole = (typeof INJECTION_ROLES)[number];
+
+export type JevPresetId = "core" | "lite" | "strict" | "storyteller";
+
+export type LiveTurnStage = "gating" | "directing" | "verifying" | "repairing" | "idle";
+
+export interface LiveTurnPhase {
+  chatId: string | null;
+  stage: LiveTurnStage;
+  detail: string;
+  startedAt: number;
+}
+
+export interface ChatNotesState {
+  chatNotes: string;
+  oneShotNote: string;
+  forceNextTurn: boolean;
+  turnsSinceDirector: number;
+  updatedAt: number;
+}
+
+export const DEFAULT_CHAT_NOTES: ChatNotesState = {
+  chatNotes: "",
+  oneShotNote: "",
+  forceNextTurn: false,
+  turnsSinceDirector: 0,
+  updatedAt: 0,
+};
+
+export interface DirectorStatePatch {
+  location?: string | null;
+  dangerDelta?: number;
+  tensionDelta?: number;
+  charactersAdd?: string[];
+  charactersRemove?: string[];
+  hookAdd?: string;
+  hookResolve?: string;
+  pressureAdd?: string;
+  pressureResolve?: string;
+  relationshipDelta?: { character: string; delta: number };
+  clockAdvanceMinutes?: number;
+}
+
 export type LlmMessagePartLike =
   | { type: "text"; text: string }
   | { type: "image"; data?: string; mime_type?: string }
   | { type: "audio"; data?: string; mime_type?: string }
+  | { type: "video"; data?: string; mime_type?: string }
   | { type: "tool_use"; id?: string; name?: string; input?: Record<string, unknown> }
   | { type: "tool_result"; tool_use_id?: string; content?: string; is_error?: boolean };
 
@@ -51,6 +104,13 @@ export interface LumiWorldSettings {
   activePromptPresetId: string;
   promptPresets: PromptPreset[];
   runLogLimit: number;
+  injectionPosition: InjectionPosition;
+  injectionDepth: number;
+  injectionRole: InjectionRole;
+  cadenceEveryNTurns: number;
+  showLivePhasePill: boolean;
+  worldStateEnabled: boolean;
+  injectWorldStateToDirector: boolean;
   jev: JevSettings;
 }
 
@@ -327,6 +387,8 @@ export interface RunLogEntry {
   worldInfoFetchedCount?: number | null;
   worldInfoFallbackTaggedCount?: number | null;
   worldInfoFetchError?: string | null;
+  injectionPosition?: InjectionPosition | null;
+  injectionIndex?: number | null;
   /** Jev gate diagnostics for this turn. Absent when Jev was not consulted. */
   jev?: JevTurnDiagnostics | null;
   /** Full text for the latest turn only; older run entries retain summaries. */
@@ -586,6 +648,13 @@ export const DEFAULT_SETTINGS: LumiWorldSettings = {
   activePromptPresetId: BUILTIN_PROMPT_PRESET_ID,
   promptPresets: [],
   runLogLimit: DEFAULT_RUN_LOG_LIMIT,
+  injectionPosition: "before_last_user",
+  injectionDepth: 1,
+  injectionRole: "system",
+  cadenceEveryNTurns: 1,
+  showLivePhasePill: true,
+  worldStateEnabled: true,
+  injectWorldStateToDirector: true,
   jev: { ...DEFAULT_JEV_SETTINGS },
 };
 
@@ -933,6 +1002,22 @@ export function normalizeSettings(value: unknown): LumiWorldSettings {
   const systemTemplate = selectedPreset?.systemTemplate ?? DEFAULT_SYSTEM_TEMPLATE;
   const userTemplate = selectedPreset?.userTemplate ?? DEFAULT_USER_TEMPLATE;
 
+  const jev = normalizeJevSettings(obj.jev, obj.jev && typeof obj.jev === "object"
+    ? { includeWorldInfoEntries, includeUserPersona, includeCharacter }
+    : DEFAULT_SETTINGS);
+  const worldStateEnabled = typeof obj.worldStateEnabled === "boolean"
+    ? obj.worldStateEnabled
+    : jev.worldStateEnabled;
+  jev.worldStateEnabled = worldStateEnabled;
+  const rawInjectionPosition = cleanString(obj.injectionPosition) as InjectionPosition;
+  const injectionPosition: InjectionPosition = INJECTION_POSITIONS.includes(rawInjectionPosition)
+    ? rawInjectionPosition
+    : DEFAULT_SETTINGS.injectionPosition;
+  const rawInjectionRole = cleanString(obj.injectionRole) as InjectionRole;
+  const injectionRole: InjectionRole = INJECTION_ROLES.includes(rawInjectionRole)
+    ? rawInjectionRole
+    : DEFAULT_SETTINGS.injectionRole;
+
   return {
     enabled: typeof obj.enabled === "boolean" ? obj.enabled : DEFAULT_SETTINGS.enabled,
     connectionId: cleanNullableString(obj.connectionId),
@@ -953,9 +1038,32 @@ export function normalizeSettings(value: unknown): LumiWorldSettings {
     activePromptPresetId,
     promptPresets,
     runLogLimit: integerInRange(obj.runLogLimit, DEFAULT_SETTINGS.runLogLimit, 0, 50),
-    jev: normalizeJevSettings(obj.jev, obj.jev && typeof obj.jev === "object"
-      ? { includeWorldInfoEntries, includeUserPersona, includeCharacter }
-      : DEFAULT_SETTINGS),
+    injectionPosition,
+    injectionDepth: integerInRange(obj.injectionDepth, DEFAULT_SETTINGS.injectionDepth, 0, 12),
+    injectionRole,
+    cadenceEveryNTurns: integerInRange(obj.cadenceEveryNTurns, DEFAULT_SETTINGS.cadenceEveryNTurns, 1, 10),
+    showLivePhasePill: typeof obj.showLivePhasePill === "boolean" ? obj.showLivePhasePill : DEFAULT_SETTINGS.showLivePhasePill,
+    worldStateEnabled,
+    injectWorldStateToDirector: typeof obj.injectWorldStateToDirector === "boolean"
+      ? obj.injectWorldStateToDirector
+      : DEFAULT_SETTINGS.injectWorldStateToDirector,
+    jev,
+  };
+}
+
+export function chatNotesPath(chatId: string): string {
+  const safe = chatId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "unscoped";
+  return `chats/${safe}/notes.json`;
+}
+
+export function normalizeChatNotes(value: unknown): ChatNotesState {
+  const obj = asRecord(value);
+  return {
+    chatNotes: cleanString(obj.chatNotes),
+    oneShotNote: cleanString(obj.oneShotNote),
+    forceNextTurn: obj.forceNextTurn === true,
+    turnsSinceDirector: integerInRange(obj.turnsSinceDirector, 0, 0, 1000),
+    updatedAt: Number.isFinite(Number(obj.updatedAt)) ? Number(obj.updatedAt) : 0,
   };
 }
 
@@ -987,6 +1095,10 @@ export function normalizeRunLog(value: unknown, limit = DEFAULT_RUN_LOG_LIMIT): 
         worldInfoFetchedCount: obj.worldInfoFetchedCount == null ? null : integerInRange(obj.worldInfoFetchedCount, 0, 0, Number.MAX_SAFE_INTEGER),
         worldInfoFallbackTaggedCount: obj.worldInfoFallbackTaggedCount == null ? null : integerInRange(obj.worldInfoFallbackTaggedCount, 0, 0, Number.MAX_SAFE_INTEGER),
         worldInfoFetchError: cleanNullableString(obj.worldInfoFetchError),
+        injectionPosition: INJECTION_POSITIONS.includes(cleanString(obj.injectionPosition) as InjectionPosition)
+          ? (cleanString(obj.injectionPosition) as InjectionPosition)
+          : null,
+        injectionIndex: obj.injectionIndex == null ? null : integerInRange(obj.injectionIndex, 0, 0, Number.MAX_SAFE_INTEGER),
         jev: normalizeJevTurnDiagnostics(obj.jev),
         trace: normalizeTurnTrace(obj.trace),
       };
@@ -1053,6 +1165,8 @@ export function serializeMessageContent(content: LlmMessageLike["content"]): str
           return `[image:${part.mime_type || "unknown"}]`;
         case "audio":
           return `[audio:${part.mime_type || "unknown"}]`;
+        case "video":
+          return `[video:${part.mime_type || "unknown"}]`;
         case "tool_use":
           return `[tool_use:${part.name || "tool"} ${safeJson(part.input || {})}]`;
         case "tool_result":
@@ -1215,21 +1329,30 @@ export async function resolveWorldInfoContextMessages(options: {
   const fetchedMessages: LlmMessageLike[] = [];
   const seenContent = new Set<string>();
   if (options.canFetchWorldBooks && options.fetchEntry && activated.length > 0) {
-    for (const entrySummary of activated) {
-      try {
-        const entry = await options.fetchEntry(entrySummary.id);
-        const content = typeof entry?.content === "string" ? resolveIdentityMacros(entry.content, options.identity).trim() : "";
-        if (!entry || !content || seenContent.has(content)) continue;
-        seenContent.add(content);
-        const message = makeControllerContextMessage(
-          makeWorldInfoLabel(entry, entrySummary, fetchedMessages.length),
-          content,
-          normalizeRole(entry.role),
-        );
-        if (message) fetchedMessages.push(message);
-      } catch (error) {
-        fetchErrors.push(errorMessage(error));
+    const settled = await Promise.all(
+      activated.map(async (entrySummary) => {
+        try {
+          const entry = await options.fetchEntry!(entrySummary.id);
+          return { entrySummary, entry, error: null as string | null };
+        } catch (error) {
+          return { entrySummary, entry: null, error: errorMessage(error) };
+        }
+      }),
+    );
+    for (const { entrySummary, entry, error } of settled) {
+      if (error) {
+        fetchErrors.push(error);
+        continue;
       }
+      const content = typeof entry?.content === "string" ? resolveIdentityMacros(entry.content, options.identity).trim() : "";
+      if (!entry || !content || seenContent.has(content)) continue;
+      seenContent.add(content);
+      const message = makeControllerContextMessage(
+        makeWorldInfoLabel(entry, entrySummary, fetchedMessages.length),
+        content,
+        normalizeRole(entry.role),
+      );
+      if (message) fetchedMessages.push(message);
     }
   }
 
@@ -1358,13 +1481,22 @@ export function buildControllerMessages(
   settings: LumiWorldSettings,
   snapshot: PromptSnapshot,
   context: Omit<ControllerTemplateContext, "prompt" | "maxDirectiveChars" | "timestamp" | "additionalNotes" | "user" | "char"> &
-    Partial<Pick<ControllerTemplateContext, "timestamp" | "user" | "char">>,
+    Partial<Pick<ControllerTemplateContext, "timestamp" | "user" | "char">> & {
+      chatNotes?: string | null;
+      oneShotNote?: string | null;
+      rejectedSwipe?: string | null;
+      regenFeedback?: string | null;
+      worldStateEnabled?: boolean;
+    },
 ): LlmMessageLike[] {
   const identity = normalizeIdentityMacros({
     userName: context.user,
     characterName: context.char,
   });
-  const additionalNotes = resolveIdentityMacros(settings.additionalNotes, identity).trim();
+  const globalNotes = resolveIdentityMacros(settings.additionalNotes, identity).trim();
+  const chatNotes = resolveIdentityMacros(context.chatNotes ?? "", identity).trim();
+  const oneShotNote = resolveIdentityMacros(context.oneShotNote ?? "", identity).trim();
+  const includeStatePatchSchema = context.worldStateEnabled ?? settings.worldStateEnabled;
   const vars: ControllerTemplateContext = {
     prompt: snapshot.prompt,
     generationType: context.generationType,
@@ -1377,17 +1509,38 @@ export function buildControllerMessages(
     user: identity.userName,
     char: identity.characterName,
   };
-  const renderedSystem = [
+  const systemParts = [
     renderTemplate(settings.systemTemplate, vars),
     "Current-scene authority: Only marked chat history establishes what has happened, where the scene is, and who is present. Character, persona, and World Info context are background reference, not a record of current events. Derived scene state is advisory and must yield to the chat if stale. The latest completed player chat action already happened exactly as written: preserve its actor, target, objects, and outcome. Start after that action; never rewind it, redirect it to another target, or give its objects to another character without a new on-scene event. If other context conflicts with chat, follow the chat.",
-  ].join("\n\n");
+  ];
+  if (includeStatePatchSchema) {
+    systemParts.push(
+      'Optional scene-state ledger update: when returning JSON, you may also include an optional "state_patch" object with only the fields that genuinely changed this turn: {"location":"optional place","danger_delta":-1|0|1,"tension_delta":-2..2,"characters_add":["NPC"],"characters_remove":["NPC"],"hook_add":"optional short open hook","hook_resolve":"optional resolved hook","pressure_add":"optional offscreen pressure","pressure_resolve":"optional resolved pressure","relationship_delta":{"character":"NPC","delta":-2..2},"clock_advance_minutes":0}. Omit unchanged fields or omit state_patch entirely if nothing persisted changed.',
+    );
+  }
+  const renderedSystem = systemParts.join("\n\n");
   const renderedUser = renderTemplate(settings.userTemplate, vars);
   const messages: LlmMessageLike[] = [{ role: "system", content: renderedSystem }];
-  if (additionalNotes) {
+  const noteSections: string[] = [];
+  if (globalNotes) noteSections.push(`Global notes:\n${globalNotes}`);
+  if (chatNotes) noteSections.push(`Chat notes:\n${chatNotes}`);
+  if (oneShotNote) noteSections.push(`One-shot next-turn guidance (highest priority for this reply):\n${oneShotNote}`);
+  if (noteSections.length) {
     messages.push({
       role: "system",
-      content: ["Additional LumiWorld controller notes:", additionalNotes].join("\n"),
+      content: [
+        "Additional LumiWorld controller notes:",
+        noteSections.length === 1 && globalNotes && !chatNotes && !oneShotNote ? globalNotes : noteSections.join("\n\n"),
+      ].join("\n"),
     });
+  }
+  const rejectedSwipe = typeof context.rejectedSwipe === "string" ? context.rejectedSwipe.trim() : "";
+  const regenFeedback = typeof context.regenFeedback === "string" ? context.regenFeedback.trim() : "";
+  if (rejectedSwipe || regenFeedback) {
+    const revisionParts = ["Regeneration / swipe steering:"];
+    if (regenFeedback) revisionParts.push(`User regeneration feedback (follow closely):\n${regenFeedback.slice(0, 1500)}`);
+    if (rejectedSwipe) revisionParts.push(`Previous rejected reply (steer toward a meaningfully different beat instead of repeating it):\n${rejectedSwipe.slice(0, 2000)}`);
+    messages.push({ role: "system", content: revisionParts.join("\n\n") });
   }
   messages.push({ role: "user", content: renderedUser });
   return messages;
@@ -1589,6 +1742,159 @@ export function parseControllerThreadLabelFromResponse(response: unknown): strin
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const label = (parsed as Record<string, unknown>).thread_label;
   return typeof label === "string" ? label : null;
+}
+
+function cleanShortPatchText(value: unknown, maxChars = 140): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.replace(/\s+/g, " ").trim().slice(0, maxChars);
+  return text || undefined;
+}
+
+function cleanPatchStringList(value: unknown, limit = 8): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value
+    .map((entry) => cleanShortPatchText(entry, 80))
+    .filter((entry): entry is string => Boolean(entry));
+  return items.length ? [...new Set(items)].slice(0, limit) : undefined;
+}
+
+function cleanPatchInt(value: unknown, min: number, max: number): number | undefined {
+  if (value == null || value === "") return undefined;
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return undefined;
+  const rounded = Math.round(n);
+  return Math.min(max, Math.max(min, rounded));
+}
+
+/** Parses an optional structured `state_patch` object from JSON Director output. */
+export function parseControllerStatePatch(raw: unknown): DirectorStatePatch | null {
+  if (typeof raw !== "string") return null;
+  const parsed = findJsonObject(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const root = parsed as Record<string, unknown>;
+  const candidate = root.state_patch ?? root.statePatch;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+  const obj = candidate as Record<string, unknown>;
+  const patch: DirectorStatePatch = {};
+
+  if (obj.location === null) {
+    patch.location = null;
+  } else {
+    const location = cleanShortPatchText(obj.location, 140);
+    if (location) patch.location = location;
+  }
+  const dangerDelta = cleanPatchInt(obj.danger_delta ?? obj.dangerDelta, -2, 2);
+  if (dangerDelta !== undefined && dangerDelta !== 0) patch.dangerDelta = dangerDelta;
+  const tensionDelta = cleanPatchInt(obj.tension_delta ?? obj.tensionDelta, -2, 2);
+  if (tensionDelta !== undefined && tensionDelta !== 0) patch.tensionDelta = tensionDelta;
+  const charactersAdd = cleanPatchStringList(obj.characters_add ?? obj.charactersAdd, 8);
+  if (charactersAdd) patch.charactersAdd = charactersAdd;
+  const charactersRemove = cleanPatchStringList(obj.characters_remove ?? obj.charactersRemove, 8);
+  if (charactersRemove) patch.charactersRemove = charactersRemove;
+  const hookAdd = cleanShortPatchText(obj.hook_add ?? obj.hookAdd, 140);
+  if (hookAdd) patch.hookAdd = hookAdd;
+  const hookResolve = cleanShortPatchText(obj.hook_resolve ?? obj.hookResolve, 140);
+  if (hookResolve) patch.hookResolve = hookResolve;
+  const pressureAdd = cleanShortPatchText(obj.pressure_add ?? obj.pressureAdd, 140);
+  if (pressureAdd) patch.pressureAdd = pressureAdd;
+  const pressureResolve = cleanShortPatchText(obj.pressure_resolve ?? obj.pressureResolve, 140);
+  if (pressureResolve) patch.pressureResolve = pressureResolve;
+  const relRaw = obj.relationship_delta ?? obj.relationshipDelta;
+  if (relRaw && typeof relRaw === "object" && !Array.isArray(relRaw)) {
+    const rel = relRaw as Record<string, unknown>;
+    const character = cleanShortPatchText(rel.character, 80);
+    const delta = cleanPatchInt(rel.delta ?? rel.stance, -3, 3);
+    if (character && delta !== undefined && delta !== 0) {
+      patch.relationshipDelta = { character, delta };
+    }
+  }
+  const clockAdvanceMinutes = cleanPatchInt(obj.clock_advance_minutes ?? obj.clockAdvanceMinutes, 0, 10_080);
+  if (clockAdvanceMinutes !== undefined && clockAdvanceMinutes > 0) {
+    patch.clockAdvanceMinutes = clockAdvanceMinutes;
+  }
+
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
+export function parseControllerStatePatchFromResponse(response: unknown): DirectorStatePatch | null {
+  return parseControllerStatePatch(extractControllerResponseText(response));
+}
+
+export function parseControllerOutputFromResponse(response: unknown): {
+  directive: string | null;
+  threadLabel: string | null;
+  statePatch: DirectorStatePatch | null;
+} {
+  const raw = extractControllerResponseText(response);
+  return {
+    directive: parseControllerDirective(raw),
+    threadLabel: parseControllerThreadLabelFromResponse(response),
+    statePatch: parseControllerStatePatch(raw),
+  };
+}
+
+/**
+ * Inserts the Director directive at the configured prompt position so prefix
+ * KV caches stay warm and Prompt Breakdown points at the exact inserted index.
+ */
+export function insertInjectedDirective<T extends { role: MessageRole }>(
+  messages: T[],
+  injected: T,
+  options: Pick<LumiWorldSettings, "injectionPosition" | "injectionDepth">,
+): { messages: T[]; insertedIndex: number } {
+  const next = [...messages];
+  if (options.injectionPosition === "top" || next.length === 0) {
+    next.unshift(injected);
+    return { messages: next, insertedIndex: 0 };
+  }
+
+  const historyIndices: number[] = [];
+  for (let i = 0; i < next.length; i += 1) {
+    if (isChatHistoryMessage(next[i] as unknown as LlmMessageLike)) historyIndices.push(i);
+  }
+
+  let insertAt = next.length;
+  if (options.injectionPosition === "before_last_user") {
+    let lastUserHistory = -1;
+    for (let i = next.length - 1; i >= 0; i -= 1) {
+      if (next[i]!.role === "user" && isChatHistoryMessage(next[i] as unknown as LlmMessageLike)) {
+        lastUserHistory = i;
+        break;
+      }
+    }
+    if (lastUserHistory >= 0) {
+      insertAt = lastUserHistory;
+    } else if (historyIndices.length > 0) {
+      insertAt = historyIndices[historyIndices.length - 1]! + 1;
+    } else {
+      let lastUser = -1;
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        if (next[i]!.role === "user") {
+          lastUser = i;
+          break;
+        }
+      }
+      insertAt = lastUser >= 0 ? lastUser : next.length;
+    }
+  } else if (options.injectionPosition === "after_chat_history") {
+    insertAt = historyIndices.length > 0 ? historyIndices[historyIndices.length - 1]! + 1 : next.length;
+  } else if (options.injectionPosition === "depth") {
+    const depth = Math.max(0, Math.min(12, Math.floor(options.injectionDepth || 0)));
+    if (historyIndices.length > 0) {
+      if (depth === 0) {
+        insertAt = historyIndices[historyIndices.length - 1]! + 1;
+      } else if (depth >= historyIndices.length) {
+        insertAt = historyIndices[0]!;
+      } else {
+        insertAt = historyIndices[historyIndices.length - depth]!;
+      }
+    } else {
+      insertAt = Math.max(0, next.length - depth);
+    }
+  }
+
+  next.splice(insertAt, 0, injected);
+  return { messages: next, insertedIndex: insertAt };
 }
 
 export function buildInjectedDirective(directive: string): string {

@@ -33,6 +33,13 @@ export class JevTimeoutError extends Error {
   }
 }
 
+export class JevAbortedError extends Error {
+  constructor(message = "Decision request was cancelled.") {
+    super(message);
+    this.name = "JevAbortedError";
+  }
+}
+
 export type JevQuestion = DecisionQuestion;
 export type JevQuestions = Record<string, JevQuestion>;
 export type JevNoulAnswer = Extract<DecisionAnswer, { type: "noul" }>;
@@ -115,6 +122,8 @@ export interface CallJevOptions {
   /** Total wall clock remaining for this phase. */
   budgetMs?: number;
   timeoutMs?: number;
+  /** Optional parent cancellation signal (e.g. InterceptorContextDTO.signal). */
+  signal?: AbortSignal;
 }
 
 export interface CallJevResult {
@@ -122,6 +131,7 @@ export interface CallJevResult {
   response: JevResponse | null;
   error: string | null;
   timedOut: boolean;
+  aborted?: boolean;
   requests: number;
   durationMs: number;
   request: JevRequest | null;
@@ -134,10 +144,26 @@ function evaluateWithDeadline(
   evaluate: DecisionEvaluate,
   input: DecisionEvaluationInput,
   timeoutMs: number,
+  parentSignal?: AbortSignal,
 ): Promise<DecisionResult> {
+  if (parentSignal?.aborted) {
+    return Promise.reject(new JevAbortedError());
+  }
   const controller = new AbortController();
   return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+    };
+    const onParentAbort = () => {
+      cleanup();
+      const error = new JevAbortedError();
+      controller.abort(error);
+      reject(error);
+    };
+    if (parentSignal) parentSignal.addEventListener("abort", onParentAbort, { once: true });
     const timer = setTimeout(() => {
+      cleanup();
       const error = new JevTimeoutError(timeoutMs);
       controller.abort(error);
       reject(error);
@@ -145,8 +171,8 @@ function evaluateWithDeadline(
     // Catch synchronous callback errors too, and handle late settlements after
     // cancellation so they cannot become unhandled rejections or late results.
     Promise.resolve().then(() => evaluate(input, { signal: controller.signal })).then(
-      (result) => { clearTimeout(timer); resolve(result); },
-      (error) => { clearTimeout(timer); reject(error); },
+      (result) => { cleanup(); resolve(result); },
+      (error) => { cleanup(); reject(error); },
     );
   });
 }
@@ -171,10 +197,10 @@ export async function callJev(options: CallJevOptions): Promise<CallJevResult> {
     requests = 1;
     const attemptStartedAt = Date.now();
     try {
-      const result = await evaluateWithDeadline(options.evaluate, input, effectiveTimeout);
+      const result = await evaluateWithDeadline(options.evaluate, input, effectiveTimeout, options.signal);
       const response = normalizeJevResponse(result);
       attempts.push({ status: null, body: JSON.stringify(result), error: null, durationMs: Date.now() - attemptStartedAt });
-      return { ok: true, response, error: null, timedOut: false, requests, durationMs: Date.now() - startedAt, request, attempts };
+      return { ok: true, response, error: null, timedOut: false, aborted: false, requests, durationMs: Date.now() - startedAt, request, attempts };
     } catch (error) {
       attempts.push({ status: null, body: null, error: error instanceof Error ? error.message : String(error), durationMs: Date.now() - attemptStartedAt });
       throw error;
@@ -185,6 +211,7 @@ export async function callJev(options: CallJevOptions): Promise<CallJevResult> {
       response: null,
       error: error instanceof Error ? error.message : String(error),
       timedOut: error instanceof JevTimeoutError,
+      aborted: error instanceof JevAbortedError,
       requests,
       durationMs: Date.now() - startedAt,
       request,
@@ -208,6 +235,8 @@ export interface JevStateContext {
   characterSummary?: string | null;
   worldInfoSummary?: string | null;
   directorNotes?: string | null;
+  rejectedSwipe?: string | null;
+  regenFeedback?: string | null;
   worldState?: unknown;
   /** Draft directive, only for the verification phase. */
   draftDirective?: string | null;
@@ -271,11 +300,13 @@ function renderHistory(history: LlmMessageLike[], limit: number, budget: number)
  */
 const STATE_FIELD_SHARES: ReadonlyArray<{ key: string; share: number; min: number }> = [
   { key: "latest_player_action", share: 0.12, min: 120 },
-  { key: "character", share: 0.18, min: 200 },
-  { key: "world_info", share: 0.20, min: 200 },
+  { key: "character", share: 0.16, min: 200 },
+  { key: "world_info", share: 0.18, min: 200 },
   { key: "user_persona", share: 0.08, min: 120 },
   { key: "scene_state", share: 0.12, min: 120 },
   { key: "director_notes", share: 0.06, min: 80 },
+  { key: "regen_feedback", share: 0.05, min: 80 },
+  { key: "rejected_swipe", share: 0.07, min: 100 },
   { key: "draft_directive", share: 0.12, min: 120 },
 ];
 
@@ -308,6 +339,8 @@ export function buildJevState(context: JevStateContext, worldStateContext?: stri
   addOptional("user_persona", context.personaSummary);
   addOptional("scene_state", typeof worldStateContext === "string" ? worldStateContext : undefined);
   addOptional("director_notes", context.directorNotes);
+  addOptional("regen_feedback", context.regenFeedback);
+  addOptional("rejected_swipe", context.rejectedSwipe);
   addOptional("draft_directive", context.draftDirective);
 
   let compacted = false;
@@ -358,7 +391,7 @@ export function buildJevState(context: JevStateContext, worldStateContext?: stri
     chars = JSON.stringify(state).length;
   }
   if (chars > cap) {
-    for (const key of ["director_notes", "scene_state", "user_persona", "world_info", "character", "draft_directive", "latest_player_action"]) {
+    for (const key of ["rejected_swipe", "regen_feedback", "director_notes", "scene_state", "user_persona", "world_info", "character", "draft_directive", "latest_player_action"]) {
       if (chars <= cap) break;
       if (!(key in state)) continue;
       delete state[key];

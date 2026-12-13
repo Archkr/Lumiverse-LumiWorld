@@ -32,6 +32,7 @@ import {
   type GatePolicy,
   type GateValue,
   type JevGateRecord,
+  type JevPresetId,
   type JevPrimitive,
   type JevSettings,
   type JevTurnDiagnostics,
@@ -766,16 +767,118 @@ export const GATE_CATALOG: readonly GateDefinition[] = withCore([
 export const GATE_BY_ID: ReadonlyMap<string, GateDefinition> = new Map(GATE_CATALOG.map((gate) => [gate.id, gate]));
 
 const VERIFICATION_CHECKS: ReadonlyArray<{
-  id: string; clean: GateValue; blocking: GateValue[]; action: RepairAction;
+  id: string; clean: GateValue | readonly GateValue[]; blocking: readonly GateValue[]; action: RepairAction;
 }> = [
   { id: "player_agency", clean: false, blocking: [true], action: "patch" },
   { id: "continuity_guard", clean: "consistent", blocking: ["violation"], action: "soften" },
   { id: "duplicate_suppression", clean: "new", blocking: ["repeats", "near_duplicate"], action: "full_retry" },
   { id: "intensity_boundary", clean: "within_range", blocking: ["out_of_range"], action: "soften" },
   { id: "director_verification", clean: "clean", blocking: ["violation"], action: "full_retry" },
+  { id: "user_intent_arbitration", clean: ["follows_instruction", "blends", "not_applicable"], blocking: ["follows_world"], action: "patch" },
 ];
 
+function isCleanCheckValue(clean: GateValue | readonly GateValue[], value: GateValue): boolean {
+  return Array.isArray(clean) ? clean.includes(value) : value === clean;
+}
+
 const VERIFICATION_FALLBACKS: readonly GateFallback[] = ["retry", "patch", "soften", "drop", "accept", "ignore", "skip"];
+
+export interface JevGatePresetDefinition {
+  id: JevPresetId;
+  label: string;
+  description: string;
+  minConfidence: number;
+  enabledIds: readonly string[];
+}
+
+export const JEV_GATE_PRESETS: readonly JevGatePresetDefinition[] = [
+  {
+    id: "core",
+    label: "Core",
+    description: "Balanced default loop: smart triggering, filtering, routing, guardrails, and scene tracking.",
+    minConfidence: 0.55,
+    enabledIds: [...CORE_GATES],
+  },
+  {
+    id: "lite",
+    label: "Lite",
+    description: "Lowest-cost essential gates: triggering, filtering, routing, player agency, and continuity.",
+    minConfidence: 0.55,
+    enabledIds: [
+      "smart_trigger",
+      "context_filter",
+      "model_route",
+      "player_agency",
+      "continuity_guard",
+      "budget_degradation",
+    ],
+  },
+  {
+    id: "strict",
+    label: "Strict",
+    description: "Core guardrails plus user-intent arbitration, localized patching, repair strategy, and a 0.65 floor.",
+    minConfidence: 0.65,
+    enabledIds: [
+      ...CORE_GATES,
+      "user_intent_arbitration",
+      "contradiction_localization",
+      "repair_strategy",
+    ],
+  },
+  {
+    id: "storyteller",
+    label: "Storyteller",
+    description: "Core plus pacing, arc, threads, world movement, emotional release, tension/relationship diffs, and clock.",
+    minConfidence: 0.55,
+    enabledIds: [
+      ...CORE_GATES,
+      "pacing_control",
+      "arc_position",
+      "story_thread",
+      "world_movement",
+      "emotional_release",
+      "scene_state_diff",
+      "relationship_deltas",
+      "thread_lifecycle",
+      "time_clock",
+      "npc_entry_exit",
+    ],
+  },
+];
+
+/** Builds a clean sparse `gatePolicy` override map for the selected preset. */
+export function applyJevPreset(current: JevSettings, presetId: JevPresetId): JevSettings {
+  const preset = JEV_GATE_PRESETS.find((item) => item.id === presetId) ?? JEV_GATE_PRESETS[0]!;
+  if (preset.id === "core") {
+    return {
+      ...current,
+      minConfidence: preset.minConfidence,
+      gatePolicy: {},
+    };
+  }
+  const wanted = new Set(preset.enabledIds);
+  const gatePolicy: Record<string, GatePolicy> = {};
+  for (const gate of GATE_CATALOG) {
+    const shouldEnable = wanted.has(gate.id);
+    if (shouldEnable !== gate.enabledByDefault) {
+      gatePolicy[gate.id] = { enabled: shouldEnable };
+    }
+  }
+  return {
+    ...current,
+    minConfidence: preset.minConfidence,
+    gatePolicy,
+  };
+}
+
+/** Counts every gate currently enabled after applying defaults and sparse overrides. */
+export function countEnabledGates(settings: JevSettings): number {
+  let count = 0;
+  for (const policy of resolveAllGatePolicies(settings).values()) {
+    if (policy.enabled) count += 1;
+  }
+  return count;
+}
 
 /** Only expose actions that the consumer of this decision actually implements. */
 export function supportedGateFallbacks(definition: GateDefinition): readonly GateFallback[] {
@@ -902,6 +1005,8 @@ function gateApplies(definition: GateDefinition, context: TurnContext): boolean 
     case "relationship_deltas":
     case "thread_lifecycle":
       return context.worldStateEnabled || context.hasHistory;
+    case "user_intent_arbitration":
+      return context.hasDirectorNotes;
     default:
       return true;
   }
@@ -1029,16 +1134,22 @@ export function resolveGateAnswer(
     probabilities = rawAnswer.probabilities;
     probability = rawAnswer.probabilities[rawAnswer.choice] ?? null;
     confidence = rawAnswer.confidence ?? REPORTED_CONFIDENCE;
-  } else {
+  } else if (rawAnswer.type === "score") {
     value = rawAnswer.score;
     probabilities = rawAnswer.probabilities;
     probability = rawAnswer.probabilities[String(Math.round(rawAnswer.score))] ?? null;
     confidence = rawAnswer.confidence ?? REPORTED_CONFIDENCE;
+  } else {
+    return {
+      ...base,
+      usedFallback: true,
+      note: `Unsupported Decision answer type "${rawAnswer.type}", so its fallback applied.`,
+    };
   }
 
   const escalated = confidence !== null && confidence < Math.max(policy.threshold, resolveContext.minConfidence);
   const check = VERIFICATION_CHECKS.find((check) => check.id === definition.id);
-  const inconclusive = check && value !== check.clean && !check.blocking.includes(value);
+  const inconclusive = check && !isCleanCheckValue(check.clean, value) && !check.blocking.includes(value);
   const escalatedNote = escalated
     ? `Confidence ${confidence !== null ? confidence.toFixed(2) : "unknown"} is below the ${Math.max(policy.threshold, resolveContext.minConfidence).toFixed(2)} floor, so the fallback applied.`
     : undefined;
@@ -1125,6 +1236,12 @@ export function wantsStrongDirectorModel(records: JevGateRecord[]): boolean {
   return record.value === "strong";
 }
 
+export function wantsContextCompaction(records: JevGateRecord[]): boolean {
+  const record = gateRecordById(records, "context_compaction");
+  if (!record || record.usedFallback) return false;
+  return record.value === true;
+}
+
 export type RepairAction = "accept" | "full_retry" | "patch" | "soften" | "drop_claim";
 
 export interface RepairDecision {
@@ -1135,13 +1252,21 @@ export interface RepairDecision {
 /**
  * Verification drives at most one bounded repair. The guardrails are consulted
  * before the generic repair strategy so a specific violation chooses the repair
- * that actually fits it.
+ * that actually fits it. When `contradiction_localization` confirms a single
+ * replaceable element and `repair_strategy` did not override, prefer `"patch"`.
  */
 export function decideRepair(records: JevGateRecord[]): RepairDecision | null {
   const strategy = gateRecordById(records, "repair_strategy");
   const chosen = typeof strategy?.value === "string" && !strategy.usedFallback
     ? (strategy.value as RepairAction)
     : null;
+  const localizedRecord = gateRecordById(records, "contradiction_localization");
+  const localized = Boolean(localizedRecord && !localizedRecord.usedFallback && localizedRecord.value === true);
+  const pickAction = (fallbackAction: RepairAction): RepairAction => {
+    if (chosen && chosen !== "accept") return chosen;
+    if (localized && fallbackAction === "full_retry") return "patch";
+    return fallbackAction;
+  };
 
   const violation = (gateId: string, blockingValue: GateValue): JevGateRecord | undefined => {
     const record = gateRecordById(records, gateId);
@@ -1150,20 +1275,23 @@ export function decideRepair(records: JevGateRecord[]): RepairDecision | null {
   };
 
   if (violation("player_agency", true)) {
-    return { action: chosen && chosen !== "accept" ? chosen : "patch", reason: "The draft directive decided something for the player's character." };
+    return { action: pickAction("patch"), reason: "The draft directive decided something for the player's character." };
+  }
+  if (violation("user_intent_arbitration", "follows_world")) {
+    return { action: pickAction("patch"), reason: "The draft directive set aside the user's explicit Director notes." };
   }
   const duplicate = violation("duplicate_suppression", "repeats") ?? violation("duplicate_suppression", "near_duplicate");
   if (duplicate) {
-    return { action: chosen && chosen !== "accept" ? chosen : "full_retry", reason: "The draft directive repeats a development that already happened." };
+    return { action: pickAction("full_retry"), reason: "The draft directive repeats a development that already happened." };
   }
   if (violation("continuity_guard", "violation")) {
-    return { action: chosen && chosen !== "accept" ? chosen : "soften", reason: "The draft directive contradicts an established fact." };
+    return { action: pickAction("soften"), reason: "The draft directive contradicts an established fact." };
   }
   if (violation("intensity_boundary", "out_of_range")) {
-    return { action: chosen && chosen !== "accept" ? chosen : "soften", reason: "The draft directive exceeds the established intensity range." };
+    return { action: pickAction("soften"), reason: "The draft directive exceeds the established intensity range." };
   }
   if (violation("director_verification", "violation")) {
-    return { action: chosen && chosen !== "accept" ? chosen : "full_retry", reason: "Jev's overall verification flagged the draft directive." };
+    return { action: pickAction("full_retry"), reason: "Jev's overall verification flagged the draft directive." };
   }
   return null;
 }
@@ -1184,7 +1312,7 @@ export function assessVerification(records: JevGateRecord[], phaseError: string 
     const record = gateRecordById(records, check.id);
     if (!record) continue; // Disabled or inapplicable gates do not block.
     found = true;
-    if (record.usedFallback || record.value === null || record.value !== check.clean && !check.blocking.includes(record.value)) {
+    if (record.usedFallback || record.value === null || (!isCleanCheckValue(check.clean, record.value) && !check.blocking.includes(record.value))) {
       const reason = `${record.label} was inconclusive.`;
       switch (record.fallback) {
         case "accept":
@@ -1227,7 +1355,9 @@ export function countJevFlags(records: JevGateRecord[]): { fallback: number; esc
 export function withDegradationGate(
   records: JevGateRecord[],
   diagnostics: Pick<JevTurnDiagnostics, "status" | "error"> & { reason?: string | null },
+  enabled = true,
 ): JevGateRecord[] {
+  if (!enabled) return records;
   const definition = GATE_BY_ID.get("budget_degradation")!;
   const degraded = diagnostics.status !== "ok";
   const record: JevGateRecord = {
@@ -1250,7 +1380,8 @@ export function withDegradationGate(
   return [...records, record];
 }
 
-export function withConfidenceGate(records: JevGateRecord[], floor: number): JevGateRecord[] {
+export function withConfidenceGate(records: JevGateRecord[], floor: number, enabled = true): JevGateRecord[] {
+  if (!enabled) return records;
   const escalated = records.filter((record) => record.escalated);
   const record: JevGateRecord = {
     gateId: "confidence_escalation",

@@ -11,15 +11,20 @@ import {
   PRE_REBRAND_DEFAULT_SYSTEM_TEMPLATE,
   appendRunLog,
   buildControllerMessages,
+  chatNotesPath,
   currentUserContextMessages,
   buildInjectedDirective,
   describeEmptyControllerResponse,
   extractControllerResponseText,
   formatPromptForController,
+  insertInjectedDirective,
+  normalizeChatNotes,
   normalizeRunLog,
   normalizeSettings,
   parseControllerDirective,
   parseControllerDirectiveFromResponse,
+  parseControllerOutputFromResponse,
+  parseControllerStatePatch,
   parseControllerThreadLabelFromResponse,
   resolveControllerTarget,
   resolveWorldInfoContextMessages,
@@ -759,5 +764,88 @@ describe("run log retention", () => {
     expect(runs[0]?.trace?.incomingMessagesJson).toContain("chat text");
     expect(runs[0]?.jev?.phases[0]?.requestJson).toContain("chat text");
     expect(runs[0]?.jev?.revision?.revisedDirective).toBe("revised");
+  });
+});
+
+describe("v0.6 cache-friendly injection, structured state_patch, and chat notes", () => {
+  const historyMsg = (role: "user" | "assistant", content: string): LlmMessageLike => ({
+    role, content, __isChatHistory: true,
+  });
+
+  test("inserts Director note at before_last_user, after_chat_history, depth, and top", () => {
+    const base: LlmMessageLike[] = [
+      { role: "system", content: "System prompt" },
+      historyMsg("user", "First user"),
+      historyMsg("assistant", "First reply"),
+      historyMsg("user", "Latest user"),
+      { role: "system", content: "Post-history note" },
+    ];
+    const injected: LlmMessageLike = { role: "system", content: "[LumiWorld Director]\nMove." };
+
+    const beforeLast = insertInjectedDirective(base, injected, { injectionPosition: "before_last_user", injectionDepth: 1 });
+    expect(beforeLast.insertedIndex).toBe(3);
+    expect(beforeLast.messages[0]!.content).toBe("System prompt");
+    expect(beforeLast.messages[3]).toBe(injected);
+    expect(beforeLast.messages[4]!.content).toBe("Latest user");
+
+    const afterHistory = insertInjectedDirective(base, injected, { injectionPosition: "after_chat_history", injectionDepth: 1 });
+    expect(afterHistory.insertedIndex).toBe(4);
+    expect(afterHistory.messages[4]).toBe(injected);
+
+    const depth2 = insertInjectedDirective(base, injected, { injectionPosition: "depth", injectionDepth: 2 });
+    expect(depth2.insertedIndex).toBe(2);
+    expect(depth2.messages[2]).toBe(injected);
+    expect(depth2.messages[3]!.content).toBe("First reply");
+
+    const top = insertInjectedDirective(base, injected, { injectionPosition: "top", injectionDepth: 1 });
+    expect(top.insertedIndex).toBe(0);
+    expect(top.messages[0]).toBe(injected);
+  });
+
+  test("parses structured state_patch alongside director_note and clamps values", () => {
+    const raw = JSON.stringify({
+      director_note: "Let the harbour bell ring.",
+      thread_label: "Harbour blockade",
+      state_patch: {
+        location: "North Pier",
+        danger_delta: 9,
+        tension_delta: -9,
+        characters_add: ["Harbourmaster"],
+        hook_add: "Unlit barge drifting in",
+        pressure_add: "Patrol boats closing",
+        relationship_delta: { character: "Harbourmaster", delta: 2 },
+        clock_advance_minutes: 30,
+      },
+    });
+    const parsed = parseControllerOutputFromResponse({ content: raw });
+    expect(parsed.directive).toBe("Let the harbour bell ring.");
+    expect(parsed.threadLabel).toBe("Harbour blockade");
+    expect(parsed.statePatch).toEqual({
+      location: "North Pier",
+      dangerDelta: 2,
+      tensionDelta: -2,
+      charactersAdd: ["Harbourmaster"],
+      hookAdd: "Unlit barge drifting in",
+      pressureAdd: "Patrol boats closing",
+      relationshipDelta: { character: "Harbourmaster", delta: 2 },
+      clockAdvanceMinutes: 30,
+    });
+    expect(parseControllerStatePatch("Plain text directive.")).toBeNull();
+  });
+
+  test("normalizes chat notes and syncs worldStateEnabled settings", () => {
+    expect(chatNotesPath("chat-1")).toBe("chats/chat-1/notes.json");
+    const notes = normalizeChatNotes({ chatNotes: "  Keep rain heavy ", oneShotNote: "  Drop the key ", forceNextTurn: true, turnsSinceDirector: 2 });
+    expect(notes.chatNotes).toBe("Keep rain heavy");
+    expect(notes.oneShotNote).toBe("Drop the key");
+    expect(notes.forceNextTurn).toBe(true);
+    expect(notes.turnsSinceDirector).toBe(2);
+
+    const synced = normalizeSettings({ worldStateEnabled: false, injectionPosition: "depth", injectionDepth: 3, cadenceEveryNTurns: 4 });
+    expect(synced.worldStateEnabled).toBe(false);
+    expect(synced.jev.worldStateEnabled).toBe(false);
+    expect(synced.injectionPosition).toBe("depth");
+    expect(synced.injectionDepth).toBe(3);
+    expect(synced.cadenceEveryNTurns).toBe(4);
   });
 });

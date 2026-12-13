@@ -44,6 +44,7 @@ function makeState(patch: Partial<FrontendState> = {}): FrontendState {
 interface Harness {
   root: HTMLElement;
   sent: FrontendToBackend[];
+  drawerOptions: Record<string, any>;
   push: (message: BackendToFrontend) => void;
   /** Flushes the debounced settings save without waiting in real time. */
   advanceSave: () => void;
@@ -83,6 +84,7 @@ function mount(initial: FrontendState, onBadge?: (value: string | null, root: HT
   let onBackendMessage: ((payload: unknown) => void) | null = null;
   const backendHandler = (payload: unknown): void => onBackendMessage?.(payload);
   const mounted: Array<{ destroy(): void }> = [];
+  let drawerOptions: Record<string, any> = {};
 
   const ctx: any = {
     getActiveChat: () => ({ chatId: "chat-1", characterId: null }),
@@ -92,7 +94,10 @@ function mount(initial: FrontendState, onBadge?: (value: string | null, root: HT
     dom: { addStyle: () => () => {} },
     log: { info: () => {}, warn: () => {}, error: () => {} },
     ui: {
-      registerDrawerTab: () => ({ root, setBadge: (value: string | null) => onBadge?.(value, root), destroy: () => {} }),
+      registerDrawerTab: (options: Record<string, any>) => {
+        drawerOptions = options;
+        return { root, setBadge: (value: string | null) => onBadge?.(value, root), destroy: () => {} };
+      },
     },
     components: {
       mountSwitch: (host: HTMLElement, options: { checked: boolean; ariaLabel: string; onChange: (value: boolean) => void }) => {
@@ -114,6 +119,7 @@ function mount(initial: FrontendState, onBadge?: (value: string | null, root: HT
   return {
     root,
     sent,
+    drawerOptions,
     push: backendHandler,
     advanceSave: flushTimers,
     destroy: () => { destroy(); (globalThis as any).setTimeout = realSetTimeout; root.remove(); },
@@ -241,9 +247,9 @@ describe("Drawer scroll position", () => {
     const host = scrollHost(harness.root);
     const replaceChildren = harness.root.replaceChildren.bind(harness.root);
     harness.root.replaceChildren = (...nodes) => {
-      // The replacement already contains both completed views; it is never an
+      // The replacement already contains all three completed views; it is never an
       // empty shell while the browser calculates the host's scroll range.
-      expect((nodes[0] as HTMLElement).querySelectorAll("[data-lw-view]")).toHaveLength(2);
+      expect((nodes[0] as HTMLElement).querySelectorAll("[data-lw-view]")).toHaveLength(3);
       clampScroll(harness.root);
       replaceChildren(...nodes);
     };
@@ -518,12 +524,12 @@ describe("drawer views", () => {
     return [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
   }
 
-  test("registers exactly two views inside the single drawer tab", () => {
+  test("registers three views (Director, World, Jev) inside the single drawer tab", () => {
     const harness = mount(makeState());
     const list = harness.root.querySelector('[role="tablist"]');
     expect(list).not.toBeNull();
-    expect(tabs(harness.root).map((tab) => tab.textContent)).toEqual(["Director", "Jev"]);
-    expect(harness.root.querySelectorAll("[data-lw-view]")).toHaveLength(2);
+    expect(tabs(harness.root).map((tab) => tab.textContent)).toEqual(["Director", "World", "Jev"]);
+    expect(harness.root.querySelectorAll("[data-lw-view]")).toHaveLength(3);
     harness.destroy();
   });
 
@@ -550,19 +556,25 @@ describe("drawer views", () => {
     expect(saved?.type === "save_settings" && saved.settings.strongConnectionId).toBe("conn-2");
     expect(saved?.type === "save_settings" && saved.settings.strongModelOverride).toBe("strong-override");
 
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expandGate(harness.root, "model_route");
     expect(harness.root.querySelector('[data-lw-gate="model_route"]')?.textContent).toContain("Director tab");
     harness.destroy();
   });
 
-  test("opens on Director and switches to Jev on click", () => {
+  test("opens on Director and switches to World and Jev on click", () => {
     const harness = mount(makeState());
     const { director, jev } = views(harness.root);
+    const world = harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!;
     expect(director.hidden).toBe(false);
+    expect(world.hidden).toBe(true);
     expect(jev.hidden).toBe(true);
 
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
+    expect(views(harness.root).director.hidden).toBe(true);
+    expect(harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!.hidden).toBe(false);
+
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(views(harness.root).director.hidden).toBe(true);
     expect(views(harness.root).jev.hidden).toBe(false);
     harness.destroy();
@@ -571,10 +583,10 @@ describe("drawer views", () => {
   test("keeps exactly one tab selected and focusable", () => {
     const harness = mount(makeState());
     const selected = () => tabs(harness.root).map((tab) => tab.getAttribute("aria-selected"));
-    expect(selected()).toEqual(["true", "false"]);
-    tabs(harness.root)[1]!.click();
-    expect(tabs(harness.root).map((tab) => tab.getAttribute("aria-selected"))).toEqual(["false", "true"]);
-    expect(tabs(harness.root).map((tab) => tab.tabIndex)).toEqual([-1, 0]);
+    expect(selected()).toEqual(["true", "false", "false"]);
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
+    expect(tabs(harness.root).map((tab) => tab.getAttribute("aria-selected"))).toEqual(["false", "false", "true"]);
+    expect(tabs(harness.root).map((tab) => tab.tabIndex)).toEqual([-1, -1, 0]);
     harness.destroy();
   });
 
@@ -582,7 +594,10 @@ describe("drawer views", () => {
     const harness = mount(makeState());
     const first = tabs(harness.root)[0]!;
     first.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!.hidden).toBe(false);
+    tabs(harness.root)[1]!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     expect(views(harness.root).jev.hidden).toBe(false);
+    tabs(harness.root)[2]!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
     tabs(harness.root)[1]!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
     expect(views(harness.root).director.hidden).toBe(false);
     harness.destroy();
@@ -685,7 +700,10 @@ describe("drawer views", () => {
     expect(labelled(harness.root, "Enable Director")).not.toBeNull();
     expect(labelled(harness.root, "Enable Jev")).toBeNull();
 
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
+    expect(labelled(harness.root, "Enable World State")).not.toBeNull();
+
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(labelled(harness.root, "Enable Jev")).not.toBeNull();
     expect(labelled(harness.root, "Enable Director")).toBeNull();
     harness.destroy();
@@ -697,7 +715,7 @@ describe("drawer views", () => {
     }));
     const director = labelled(harness.root, "Enable Director") as HTMLInputElement;
     expect(director.checked).toBe(true);
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     const jev = labelled(harness.root, "Enable Jev") as HTMLInputElement;
     expect(jev.checked).toBe(true);
     harness.destroy();
@@ -726,9 +744,9 @@ describe("drawer views", () => {
     }));
     const status = () => harness.root.querySelector<HTMLElement>("[data-lw-header-status]")!;
     expect(status().textContent).toBe("Setup needed");
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(status().textContent).toBe("Ready");
-    tabs(harness.root)[0]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     expect(status().textContent).toBe("Setup needed");
     harness.destroy();
   });
@@ -759,7 +777,7 @@ describe("drawer views", () => {
   test("keeps one header switch across a view switch and a re-render", () => {
     const state = makeState({ settings: settings({ jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }) });
     const harness = mount(state);
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     harness.push({ type: "state", state });
     expect(harness.root.querySelectorAll(".lw-header")).toHaveLength(1);
     expect(harness.root.querySelectorAll('.lw-header input[type="checkbox"]')).toHaveLength(1);
@@ -771,7 +789,9 @@ describe("drawer views", () => {
     const harness = mount(makeState());
     const intro = () => harness.root.querySelector<HTMLElement>("[data-lw-intro]")!;
     expect(intro().textContent).toContain("private Director note");
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
+    expect(intro().textContent).toContain("persistent scene state");
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(intro().textContent).toContain("Gate the Director");
     expect(intro().textContent).not.toContain("private Director note");
     harness.destroy();
@@ -781,7 +801,9 @@ describe("drawer views", () => {
     const harness = mount(makeState());
     const title = () => harness.root.querySelector(".lw-title")!.textContent;
     expect(title()).toBe("Director");
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
+    expect(title()).toBe("World");
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(title()).toBe("Jev");
     harness.destroy();
   });
@@ -1227,6 +1249,67 @@ describe("Jev diagnostics panel", () => {
     ] }));
     expect(harness.root.querySelector(".lw-diag")?.textContent).toContain("Real turn note");
     expect(harness.root.querySelector(".lw-diag")?.textContent).not.toContain("test-timeout");
+    harness.destroy();
+  });
+});
+
+describe("v0.6 World tab, per-chat notes, injection controls, and Jev presets", () => {
+  test("renders World tab controls and dispatches manual edits, locks, and resets", () => {
+    const harness = mount(makeState({
+      activeChatId: "chat-1",
+      worldCheckpointCount: 2,
+      worldState: {
+        version: 2, turn: 3, location: "Old Pier", danger: 2, tension: 3,
+        characters: ["Ada"], hooks: [{ id: "h1", label: "Locked crate", lastAdvanced: 1, stale: false }],
+        threads: [{ id: "t1", label: "Harbour debt", status: "open", lastAdvanced: 2 }],
+        offscreenPressures: [{ id: "p1", label: "Patrol closing", status: "active", lastAdvanced: 3 }],
+        relationships: [{ character: "Ada", stance: 2, updatedTurn: 2 }],
+        clockMinutes: 90, lockedFields: {}, updatedAt: 10,
+      },
+    }));
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
+    const worldView = harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!;
+    expect(worldView.hidden).toBe(false);
+    expect(worldView.textContent).toContain("Harbour debt");
+    expect(worldView.textContent).toContain("Patrol closing");
+    expect(worldView.textContent).toContain("+1h 30m");
+
+    worldView.querySelector<HTMLButtonElement>('[data-lw-lock="location"]')!.click();
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.toggleLock?.field === "location" && m.patch.toggleLock.locked)).toBe(true);
+
+    // Two-click reset confirmation when host showConfirm is absent.
+    const resetBtn = worldView.querySelector<HTMLButtonElement>("[data-lw-reset-world]")!;
+    resetBtn.click();
+    worldView.querySelector<HTMLButtonElement>("[data-lw-reset-world]")!.click();
+    expect(harness.sent.some((m) => m.type === "reset_world_state" && m.chatId === "chat-1")).toBe(true);
+    harness.destroy();
+  });
+
+  test("registers the sidebar tab as World with the revamped globe icon", () => {
+    const harness = mount(makeState());
+    expect(harness.drawerOptions.shortName).toBe("World");
+    expect(harness.drawerOptions.iconSvg).toContain("<circle");
+    expect(harness.drawerOptions.iconSvg).toContain("<ellipse");
+    expect(harness.root.querySelector(".lw-icon svg circle")).not.toBeNull();
+    harness.destroy();
+  });
+
+  test("saves per-chat notes, toggles force-next-turn, and applies Jev presets", () => {
+    const harness = mount(makeState({ activeChatId: "chat-1" }));
+    const oneShot = harness.root.querySelector<HTMLTextAreaElement>("[data-lw-one-shot-note]")!;
+    oneShot.value = "Drop the chandelier";
+    oneShot.dispatchEvent(new dom.window.Event("input"));
+    harness.advanceSave();
+    expect(harness.sent.some((m) => m.type === "save_chat_notes" && m.patch.oneShotNote === "Drop the chandelier")).toBe(true);
+
+    harness.root.querySelector<HTMLButtonElement>("[data-lw-force-next]")!.click();
+    expect(harness.sent.some((m) => m.type === "force_next_turn" && m.enabled === true)).toBe(true);
+
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
+    harness.root.querySelector<HTMLButtonElement>('[data-lw-jev-preset="strict"]')!.click();
+    harness.advanceSave();
+    const save = harness.sent.filter((m) => m.type === "save_settings").at(-1);
+    expect(save?.type === "save_settings" && save.settings.jev?.minConfidence).toBe(0.65);
     harness.destroy();
   });
 });

@@ -229,7 +229,6 @@ describe("v0.4 backend", () => {
     const state = sent.find((message) => message.type === "state");
     expect(state?.type).toBe("state");
     if (state?.type === "state") {
-      expect("worldState" in state.state).toBe(false);
       expect(state.state.runs).toEqual([]);
       expect("worldAgent" in state.state.settings).toBe(false);
     }
@@ -890,9 +889,13 @@ describe("v0.5 Jev turn flow", () => {
 
     emitEvent("GENERATION_ENDED", { generationId: "g1", chatId: "chat-state", messageId: "m1", content: "ok" }, "user-jev");
     expect(stored.has(path)).toBe(true);
-    const state = stored.get(path) as any;
-    expect(state.turn).toBe(1);
-    expect(state.tension).toBe(3);
+    const doc = stored.get(path) as any;
+    expect(doc.version).toBe(2);
+    expect(doc.state.turn).toBe(1);
+    // score 3 => +1 delta from 0 => 1
+    expect(doc.state.tension).toBe(1);
+    expect(doc.checkpoints).toHaveLength(1);
+    expect(doc.checkpoints[0].messageId).toBe("m1");
   });
 
   test("adds the final visible reply and scene-state result to the same turn trace", async () => {
@@ -965,7 +968,7 @@ describe("v0.5 Jev turn flow", () => {
     expect(stored.has("chats/chat-race/world.json")).toBe(false);
 
     emitEvent("GENERATION_ENDED", { generationId: "gen-b", chatId: "chat-race", messageId: "m-b", content: "b" }, "user-jev");
-    expect((stored.get("chats/chat-race/world.json") as any).turn).toBe(1);
+    expect((stored.get("chats/chat-race/world.json") as any).state.turn).toBe(1);
   });
 
   test("a late stop from an older generation cannot discard the newer turn", async () => {
@@ -981,7 +984,7 @@ describe("v0.5 Jev turn flow", () => {
 
     emitEvent("GENERATION_STOPPED", { generationId: "gen-a", chatId: "chat-stop-race" }, "user-jev");
     emitEvent("GENERATION_ENDED", { generationId: "gen-b", chatId: "chat-stop-race", messageId: "m-b", content: "b" }, "user-jev");
-    expect((stored.get("chats/chat-stop-race/world.json") as any).turn).toBe(1);
+    expect((stored.get("chats/chat-stop-race/world.json") as any).state.turn).toBe(1);
   });
 
   test("a duplicated end event for one generation commits once", async () => {
@@ -993,10 +996,10 @@ describe("v0.5 Jev turn flow", () => {
     beginGeneration("chat-dup", "gen-dup");
     await runJevTurn("chat-dup");
     emitEvent("GENERATION_ENDED", { generationId: "gen-dup", chatId: "chat-dup", messageId: "m1", content: "ok" }, "user-jev");
-    const first = (stored.get("chats/chat-dup/world.json") as any).turn;
+    const first = (stored.get("chats/chat-dup/world.json") as any).state.turn;
     // A second report for the same generation must not advance the world again.
     emitEvent("GENERATION_ENDED", { generationId: "gen-dup", chatId: "chat-dup", messageId: "m1", content: "ok" }, "user-jev");
-    expect((stored.get("chats/chat-dup/world.json") as any).turn).toBe(first);
+    expect((stored.get("chats/chat-dup/world.json") as any).state.turn).toBe(first);
   });
 
   test("prompt previews skip the Director and Jev even during a live generation", async () => {
@@ -1268,5 +1271,154 @@ describe("native Decision drawer protocol", () => {
     const result = sent.find((message) => message.type === "decision_models");
     expect(result?.type === "decision_models" && result.error).toContain("not found");
     expect(result?.type === "decision_models" && result.models).toEqual([]);
+  });
+});
+
+describe("v0.6 cache-friendly injection, World State ledger, per-chat notes, and timeline lifecycle", () => {
+  test("inserts Director note before the last user message with exact Prompt Breakdown index", async () => {
+    stored.set("global/settings.json", { ...baseSettings, injectionPosition: "before_last_user" });
+    const messages = [
+      { role: "system", content: "Stable system prefix" },
+      { role: "user", content: "Earlier turn", __isChatHistory: true },
+      { role: "assistant", content: "Earlier reply", __isChatHistory: true },
+      { role: "user", content: "Latest player action", __isChatHistory: true },
+    ];
+    const result = await interceptor!(messages, { chatId: "chat-cache", userId: "user-v6", generationType: "normal" });
+    expect(result.messages[0].content).toBe("Stable system prefix");
+    expect(result.messages[3].content).toContain("[LumiWorld Director]");
+    expect(result.messages[4].content).toBe("Latest player action");
+    expect(result.breakdown).toEqual([{ messageIndex: 3, name: "LumiWorld Director" }]);
+  });
+
+  test("commits standalone Director World State without Jev and feeds Scene State into subsequent turns", async () => {
+    stored.set("global/settings.json", { ...baseSettings, worldStateEnabled: true, injectWorldStateToDirector: true });
+    const origRaw = (globalThis as any).spindle.generate.raw;
+    (globalThis as any).spindle.generate.raw = async (input: any) => {
+      generatedMessages.push(input.messages);
+      return {
+        content: JSON.stringify({
+          director_note: "Let fog roll over the pier.",
+          thread_label: "Harbour mist",
+          state_patch: { location: "Foggy Pier", tension_delta: 2, characters_add: ["Watchman"] },
+        }),
+      };
+    };
+    try {
+      beginGeneration("chat-standalone", "gen-s1", "user-v6");
+      await interceptor!([{ role: "user", content: "Step onto the pier.", __isChatHistory: true }], {
+        chatId: "chat-standalone", userId: "user-v6", generationType: "normal",
+      });
+      emitEvent("GENERATION_ENDED", { generationId: "gen-s1", chatId: "chat-standalone", messageId: "msg-1", content: "ok" }, "user-v6");
+      await new Promise((r) => setTimeout(r, 0));
+
+      const doc = stored.get("chats/chat-standalone/world.json") as any;
+      expect(doc.state.location).toBe("Foggy Pier");
+      expect(doc.state.tension).toBe(2);
+      expect(doc.state.characters).toEqual(["Watchman"]);
+      expect(doc.checkpoints).toHaveLength(1);
+
+      // Next turn injects Scene State into the Director prompt.
+      generatedMessages.length = 0;
+      beginGeneration("chat-standalone", "gen-s2", "user-v6");
+      await interceptor!([{ role: "user", content: "Call out to the watchman.", __isChatHistory: true }], {
+        chatId: "chat-standalone", userId: "user-v6", generationType: "normal",
+      });
+      expect(JSON.stringify(generatedMessages[0])).toContain("Location: Foggy Pier");
+    } finally {
+      (globalThis as any).spindle.generate.raw = origRaw;
+    }
+  });
+
+  test("clears one-shot note after reply succeeds, forwards regenFeedback/rejectedSwipe, and respects cadence", async () => {
+    stored.set("global/settings.json", { ...baseSettings, cadenceEveryNTurns: 2 });
+    await messageHandler!({
+      type: "save_chat_notes",
+      chatId: "chat-notes",
+      patch: { chatNotes: "Keep the storm heavy.", oneShotNote: "Trigger a sudden blackout." },
+    }, "user-v6");
+
+    // One-shot note overrides cadence and appears in Director messages.
+    beginGeneration("chat-notes", "gen-n1", "user-v6");
+    await interceptor!([{ role: "user", content: "Check the breaker.", __isChatHistory: true }], {
+      chatId: "chat-notes",
+      userId: "user-v6",
+      generationType: "regenerate",
+      rejectedSwipe: "Everything stayed calmly lit.",
+      regenFeedback: "Make the blackout immediate.",
+    });
+    const prompt = JSON.stringify(generatedMessages.at(-1));
+    expect(prompt).toContain("Keep the storm heavy.");
+    expect(prompt).toContain("Trigger a sudden blackout.");
+    expect(prompt).toContain("Make the blackout immediate.");
+    expect(prompt).toContain("Everything stayed calmly lit.");
+
+    emitEvent("GENERATION_ENDED", { generationId: "gen-n1", chatId: "chat-notes", messageId: "m1", content: "done" }, "user-v6");
+    await new Promise((r) => setTimeout(r, 0));
+
+    const notesAfter = stored.get("chats/chat-notes/notes.json") as any;
+    expect(notesAfter.oneShotNote).toBe("");
+    expect(notesAfter.chatNotes).toBe("Keep the storm heavy.");
+
+    // Next turn has no one-shot note and cadence=2 -> skipped!
+    const beforeGens = generations;
+    const msgs = [{ role: "user", content: "Wait quietly.", __isChatHistory: true }];
+    const skippedRes = await interceptor!(msgs, { chatId: "chat-notes", userId: "user-v6", generationType: "normal" });
+    expect(skippedRes).toBe(msgs);
+    expect(generations).toBe(beforeGens);
+  });
+
+  test("syncs World State on MESSAGE_SWIPED, rolls back on MESSAGE_DELETED, and clones on CHAT_FORKED", async () => {
+    await messageHandler!({
+      type: "update_world_state",
+      chatId: "chat-tl",
+      patch: { location: "Harbour", tension: 3 },
+    }, "user-v6");
+    await messageHandler!({
+      type: "save_chat_notes",
+      chatId: "chat-tl",
+      patch: { chatNotes: "Forkable chat note" },
+    }, "user-v6");
+
+    // Seed two checkpoints on chat-tl.
+    const doc = stored.get("chats/chat-tl/world.json") as any;
+    doc.checkpoints = [
+      { messageId: "m1", swipeId: 0, parentMessageId: null, state: { ...doc.state, location: "Harbour", turn: 1 }, committedAt: 1 },
+      { messageId: "m2", swipeId: 0, parentMessageId: "m1", state: { ...doc.state, location: "Ship Deck", turn: 2 }, committedAt: 2 },
+      { messageId: "m2", swipeId: 1, parentMessageId: "m1", state: { ...doc.state, location: "Tavern", turn: 2 }, committedAt: 3 },
+    ];
+    doc.state = { ...doc.state, location: "Tavern", turn: 2 };
+    stored.set("chats/chat-tl/world.json", doc);
+
+    emitEvent("MESSAGE_SWIPED", { chatId: "chat-tl", action: "navigated", swipeId: 0, message: { id: "m2", swipe_id: 0 } }, "user-v6");
+    await new Promise((r) => setTimeout(r, 0));
+    expect((stored.get("chats/chat-tl/world.json") as any).state.location).toBe("Ship Deck");
+
+    emitEvent("CHAT_FORKED", { sourceChatId: "chat-tl", forkedChatId: "chat-tl-fork", forkedAtMessageId: "m1" }, "user-v6");
+    await new Promise((r) => setTimeout(r, 0));
+    expect((stored.get("chats/chat-tl-fork/world.json") as any).state.location).toBe("Harbour");
+    expect((stored.get("chats/chat-tl-fork/notes.json") as any).chatNotes).toBe("Forkable chat note");
+
+    emitEvent("MESSAGE_DELETED", { chatId: "chat-tl", messageId: "m2" }, "user-v6");
+    await new Promise((r) => setTimeout(r, 0));
+    expect((stored.get("chats/chat-tl/world.json") as any).state.location).toBe("Harbour");
+  });
+
+  test("emits turn_phase events, counts default-on gates in activeGateCount, and aborts when context.signal aborts", async () => {
+    stored.set("global/settings.json", { ...baseSettings, jev: jevSettings() });
+    await messageHandler!({ type: "ready", chatId: "chat-phase" }, "user-v6");
+    const initialState = sent.filter((m) => m.type === "state").at(-1);
+    expect(initialState?.type === "state" && initialState.state.activeGateCount).toBe(11);
+
+    const abortController = new AbortController();
+    abortController.abort();
+    const msgs = [{ role: "user", content: "Cancelled turn", __isChatHistory: true }];
+    const res = await interceptor!(msgs, {
+      chatId: "chat-phase",
+      userId: "user-v6",
+      generationType: "normal",
+      signal: abortController.signal,
+    });
+    expect(res).toBe(msgs);
+    expect(sent.some((m) => m.type === "turn_phase" && m.phase === null)).toBe(true);
   });
 });

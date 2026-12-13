@@ -4,9 +4,12 @@ import {
   GATE_CATALOG,
   GATE_CATEGORY_LABELS,
   GATE_BY_ID,
+  JEV_GATE_PRESETS,
+  applyJevPreset,
   assessVerification,
   contextFilterDecision,
   coreGateIds,
+  countEnabledGates,
   decideRepair,
   directorGuidanceFromGates,
   planGates,
@@ -15,6 +18,7 @@ import {
   resolveGatePolicy,
   shouldRunDirector,
   supportedGateFallbacks,
+  wantsContextCompaction,
   wantsStrongDirectorModel,
   withConfidenceGate,
   withDegradationGate,
@@ -462,5 +466,57 @@ describe("cross-cutting gates", () => {
     const record = records.find((entry) => entry.gateId === "confidence_escalation")!;
     expect(record.value).toBe(true);
     expect(record.note).toMatch(/\bb\b/);
+    expect(withConfidenceGate([base], 0.55, false)).toEqual([base]);
+    expect(withDegradationGate([base], { status: "degraded", error: "x" }, false)).toEqual([base]);
+  });
+});
+
+describe("v0.6 wired gates and presets", () => {
+  const record = (patch: Partial<JevGateRecord>): JevGateRecord => ({
+    gateId: "x", label: "x", primitive: "noul", phase: "verify",
+    value: null, probability: null, confidence: 0.9, confidenceDerived: false,
+    threshold: 0.55, escalated: false, usedFallback: false, fallback: "patch",
+    ...patch,
+  });
+
+  test("prefers patch over full_retry when contradiction_localization is confidently true", () => {
+    const decision = decideRepair([
+      record({ gateId: "director_verification", value: "violation", primitive: "choice" }),
+      record({ gateId: "contradiction_localization", value: true }),
+    ]);
+    expect(decision?.action).toBe("patch");
+  });
+
+  test("wires user_intent_arbitration when Director notes are present", () => {
+    const withoutNotes = planGates("verify", settings({ gatePolicy: { user_intent_arbitration: { enabled: true } } }), {
+      ...fullContext,
+      hasDirectorNotes: false,
+    });
+    expect(withoutNotes.skipped).toContain("user_intent_arbitration");
+
+    const withNotes = planGates("verify", settings({ gatePolicy: { user_intent_arbitration: { enabled: true } } }), fullContext);
+    expect(withNotes.gates.some((g) => g.policy.definition.id === "user_intent_arbitration")).toBe(true);
+
+    expect(assessVerification([
+      record({ gateId: "user_intent_arbitration", value: "follows_world", primitive: "choice" }),
+    ]).verdict).toBe("violation");
+    expect(assessVerification([
+      record({ gateId: "user_intent_arbitration", value: "blends", primitive: "choice" }),
+    ]).verdict).toBe("clean");
+  });
+
+  test("detects confident context_compaction requests", () => {
+    expect(wantsContextCompaction([record({ gateId: "context_compaction", phase: "gate", value: true })])).toBe(true);
+    expect(wantsContextCompaction([record({ gateId: "context_compaction", phase: "gate", value: true, usedFallback: true })])).toBe(false);
+    expect(wantsContextCompaction([record({ gateId: "context_compaction", phase: "gate", value: false })])).toBe(false);
+  });
+
+  test("applies Jev presets and accurately counts enabled gates", () => {
+    expect(countEnabledGates(settings())).toBe(coreGateIds().length);
+    for (const preset of JEV_GATE_PRESETS) {
+      const applied = applyJevPreset(settings(), preset.id);
+      expect(countEnabledGates(applied)).toBe(preset.enabledIds.length);
+      expect(applied.minConfidence).toBe(preset.minConfidence);
+    }
   });
 });

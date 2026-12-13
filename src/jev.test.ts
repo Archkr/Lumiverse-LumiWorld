@@ -331,4 +331,36 @@ describe("state cap enforcement", () => {
     expect(projection.chars).toBeLessThanOrEqual(2000);
     expect((projection.state as Record<string, unknown>).generation_type).toBe("regenerate");
   });
+
+  test("projects rejectedSwipe and regenFeedback within maxStateChars and respects external AbortSignal", async () => {
+    const projection = buildJevState({
+      settings: { historyMessageLimit: 4, maxStateChars: 1200 },
+      generationType: "regenerate",
+      chatId: "chat-1",
+      history: [{ role: "user", content: "Open the gate." }],
+      rejectedSwipe: "The guard smiled politely and waved you in.",
+      regenFeedback: "Make the guard suspicious instead.",
+    });
+    expect(projection.chars).toBeLessThanOrEqual(1200);
+    expect((projection.state as Record<string, unknown>).regen_feedback).toContain("Make the guard suspicious");
+    expect((projection.state as Record<string, unknown>).rejected_swipe).toContain("guard smiled");
+
+    const controller = new AbortController();
+    let seenSignal: AbortSignal | undefined;
+    const pending = callJev({
+      config: { connectionId: null, model: "", timeoutMs: 5000 },
+      state: { generation_type: "normal" },
+      questions: { q: { type: "noul", instructions: "Test?" } },
+      signal: controller.signal,
+      evaluate: (_input, opts) => new Promise((_resolve, reject) => {
+        seenSignal = opts?.signal;
+        opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      }),
+    });
+    controller.abort();
+    const res = await pending;
+    expect(res.ok).toBe(false);
+    expect(res.aborted).toBe(true);
+    expect(seenSignal?.aborted).toBe(true);
+  });
 });
