@@ -3363,17 +3363,16 @@ function commitWorldState(state, records, threadLabel, extras = {}) {
   const clockChoice = readChoice(allRecords, "time_clock");
   const npcEntryChoice = readChoice(allRecords, "npc_entry_exit");
   const lifecycle = readChoice(allRecords, "thread_lifecycle");
-  const sceneTrackingExplicitlyNo = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === false);
   const sceneTrackingExplicitlyYes = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === true);
   const allowJevStateMutations = !jevUsed ? false : sceneChanged ? sceneTrackingExplicitlyYes : Boolean(tensionScore !== null || relationshipScore !== null || clockChoice || npcEntryChoice || lifecycle);
-  const allowDirectorPatch = Boolean(directorPatch && !sceneTrackingExplicitlyNo);
-  const allowSpatialOnly = Boolean(directorPatch?.space && sceneTrackingExplicitlyNo);
-  const allowConcreteClaims = claimExtracted !== false;
-  if (allowDirectorPatch && directorPatch && allowConcreteClaims) {
+  const allowJevConcreteClaims = claimExtracted !== false;
+  if (directorPatch) {
     if (directorPatch.location !== undefined)
       patch.location = directorPatch.location;
     if (directorPatch.dangerDelta)
       patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
+    if (directorPatch.tensionDelta)
+      patch.tension = clampLevel(state.tension + directorPatch.tensionDelta, state.tension);
     if (directorPatch.charactersAdd?.length)
       patch.charactersAdd = directorPatch.charactersAdd;
     if (directorPatch.charactersRemove?.length)
@@ -3397,36 +3396,32 @@ function commitWorldState(state, records, threadLabel, extras = {}) {
     if (directorPatch.space) {
       patch.spatialPatch = directorPatch.space;
     }
-  } else if (allowSpatialOnly && directorPatch?.space && allowConcreteClaims) {
-    patch.spatialPatch = directorPatch.space;
   }
-  if (allowJevStateMutations || allowDirectorPatch) {
-    if (allowJevStateMutations && tensionScore !== null) {
+  if (allowJevStateMutations) {
+    if (patch.tension === undefined && tensionScore !== null) {
       const delta = Math.round(tensionScore - 2);
       if (delta !== 0)
         patch.tension = clampLevel(state.tension + delta, state.tension);
-    } else if (allowDirectorPatch && directorPatch?.tensionDelta) {
-      patch.tension = clampLevel(state.tension + directorPatch.tensionDelta, state.tension);
     }
-    if (allowJevStateMutations && relationshipScore !== null && !patch.relationship) {
+    if (!patch.relationship && relationshipScore !== null) {
       const delta = Math.round(relationshipScore - 2);
       if (delta !== 0) {
         const target = cleanLabel(extras.activeCharacterName) || "scene";
         patch.relationship = { character: target, stance: delta };
       }
     }
-    if (allowJevStateMutations && clockChoice && !patch.clockAdvanceMinutes) {
+    if (!patch.clockAdvanceMinutes && clockChoice) {
       const minutes = CLOCK_MINUTES[clockChoice] ?? 0;
       if (minutes > 0)
         patch.clockAdvanceMinutes = minutes;
     }
-    if (allowJevStateMutations && allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
+    if (allowJevConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
       patch.hook = { label: "A new character has entered the scene", stale: false };
     }
   }
   const label = validateThreadLabel(threadLabel);
-  if (label && allowConcreteClaims && !sceneTrackingExplicitlyNo) {
-    const status = lifecycle ? THREAD_STATUS[lifecycle] : allowJevStateMutations || allowDirectorPatch || !jevUsed ? "open" : undefined;
+  if (label) {
+    const status = lifecycle ? THREAD_STATUS[lifecycle] : "open";
     if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
       patch.thread = { label, status };
     }
@@ -4615,7 +4610,7 @@ async function handleInterceptor(messages, context) {
   const contextGenId = extractGenerationId(context);
   const trackedGenId = chatId && userId ? activeGenerationIds.get(generationChatKey(userId, chatId)) : undefined;
   const generationId = contextGenId ?? trackedGenId;
-  if (contextGenId && userId && chatId && !trackedGenId) {
+  if (contextGenId && userId && chatId && trackedGenId !== contextGenId) {
     activeGenerationIds.set(generationChatKey(userId, chatId), contextGenId);
   }
   const generationType = extractGenerationType(context);
@@ -4623,6 +4618,8 @@ async function handleInterceptor(messages, context) {
   const deadlineAt = extractDeadlineAt(context);
   const startedAt = Date.now();
   rememberChatUser(chatId, userId);
+  if (userId && chatId)
+    activeUserChats.set(userId, chatId);
   const settings = await loadSettings(userId);
   const chatNotes = await loadChatNotes(chatId, userId);
   const forcedByUser = chatNotes.forceNextTurn || Boolean(chatNotes.oneShotNote.trim());
@@ -4910,15 +4907,17 @@ async function handleInterceptor(messages, context) {
       const { space: _dropped, ...rest } = statePatch;
       return Object.keys(rest).length ? rest : null;
     })() : statePatch;
-    const canCommitWorldState = Boolean(settings.worldStateEnabled && chatId && (!jevRun.enabled || turnTrace.verificationVerdict === "clean"));
+    const hasDirectorWorldUpdate = Boolean(effectiveStatePatch || threadLabel);
+    const jevVerifiedClean = !jevRun.enabled || turnTrace.verificationVerdict === "clean";
+    const canCommitWorldState = Boolean(settings.worldStateEnabled && chatId && (hasDirectorWorldUpdate || jevVerifiedClean));
     const shouldUpdateNotes = Boolean(chatId && (chatNotes.oneShotNote.trim() || chatNotes.forceNextTurn || chatNotes.turnsSinceDirector > 0));
     let committedState = null;
     if (canCommitWorldState) {
-      committedState = commitWorldState(worldState, verifyRecords, threadLabel, {
-        gateRecords,
+      committedState = commitWorldState(worldState, jevVerifiedClean ? verifyRecords : [], threadLabel, {
+        gateRecords: jevVerifiedClean ? gateRecords : [],
         directorPatch: effectiveStatePatch,
         activeCharacterName: prepared.characterName,
-        jevUsed: jevRun.enabled
+        jevUsed: jevRun.enabled && jevVerifiedClean
       });
       worldState = committedState;
       turnTrace.worldStateAfterJson = jsonText(committedState);
@@ -5160,23 +5159,26 @@ spindle.on?.("DECISION_CONNECTION_CHANGED", (_payload, eventUserId) => {
 spindle.on?.("GENERATION_STARTED", (payload, eventUserId) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
-  if (!chatId || !generationId || !eventUserId)
+  const userId = resolveUserId(chatId, eventUserId);
+  if (!chatId || !generationId || !userId)
     return;
-  const chatKey = generationChatKey(eventUserId, chatId);
+  const chatKey = generationChatKey(userId, chatId);
   const previous = activeGenerationIds.get(chatKey);
   if (previous && previous !== generationId) {
-    const previousKey = generationCommitKey(eventUserId, chatId, previous);
+    const previousKey = generationCommitKey(userId, chatId, previous);
     const hadPendingState = Boolean(pendingCommits.get(previousKey)?.nextState);
     pendingCommits.delete(previousKey);
+    generationSpatialContexts.delete(previousKey);
     const previousRunId = generationRunIds.get(previousKey);
     generationRunIds.delete(previousKey);
     if (previousRunId)
-      patchRunTrace(eventUserId, previousRunId, {
+      patchRunTrace(userId, previousRunId, {
         generationOutcome: "superseded",
         worldStateOutcome: hadPendingState ? "discarded" : "not_used"
       });
   }
   activeGenerationIds.set(chatKey, generationId);
+  activeUserChats.set(userId, chatId);
 });
 async function runBackgroundSpatialSync(options) {
   const { userId, chatId, generationId, messageId, swipeId, assistantReply, spatialContext } = options;
@@ -5247,12 +5249,13 @@ async function runBackgroundSpatialSync(options) {
 spindle.on?.("GENERATION_ENDED", (payload, eventUserId) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
-  if (!chatId || !generationId || !eventUserId)
+  const userId = resolveUserId(chatId, eventUserId);
+  if (!chatId || !generationId || !userId)
     return;
-  const chatKey = generationChatKey(eventUserId, chatId);
+  const chatKey = generationChatKey(userId, chatId);
   if (activeGenerationIds.get(chatKey) === generationId)
     activeGenerationIds.delete(chatKey);
-  const commitKey = generationCommitKey(eventUserId, chatId, generationId);
+  const commitKey = generationCommitKey(userId, chatId, generationId);
   const pending = pendingCommits.get(commitKey);
   pendingCommits.delete(commitKey);
   const spatialContext = generationSpatialContexts.get(commitKey) ?? null;
@@ -5274,13 +5277,13 @@ spindle.on?.("GENERATION_ENDED", (payload, eventUserId) => {
   };
   if (failed) {
     if (runId)
-      patchRunTrace(eventUserId, runId, patch);
+      patchRunTrace(userId, runId, patch);
     return;
   }
   const triggerBackgroundSync = () => {
     if (replyText && replyText.trim()) {
       runBackgroundSpatialSync({
-        userId: eventUserId,
+        userId,
         chatId,
         generationId,
         messageId,
@@ -5292,7 +5295,7 @@ spindle.on?.("GENERATION_ENDED", (payload, eventUserId) => {
   };
   if (!pending) {
     if (runId)
-      patchRunTrace(eventUserId, runId, patch);
+      patchRunTrace(userId, runId, patch);
     triggerBackgroundSync();
     return;
   }
@@ -5331,22 +5334,23 @@ spindle.on?.("GENERATION_ENDED", (payload, eventUserId) => {
   }
   Promise.all(tasks).then(() => {
     if (runId)
-      return patchRunTrace(eventUserId, runId, patch);
+      return patchRunTrace(userId, runId, patch);
   }).then(() => triggerBackgroundSync()).catch((error) => {
     spindle.log.warn(`LumiWorld could not commit post-generation state: ${error instanceof Error ? error.message : String(error)}`);
     if (runId)
-      patchRunTrace(eventUserId, runId, { ...patch, worldStateOutcome: hasWorldCommit ? "save_failed" : "not_used" });
+      patchRunTrace(userId, runId, { ...patch, worldStateOutcome: hasWorldCommit ? "save_failed" : "not_used" });
   });
 });
 spindle.on?.("GENERATION_STOPPED", (payload, eventUserId) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
-  if (!chatId || !generationId || !eventUserId)
+  const userId = resolveUserId(chatId, eventUserId);
+  if (!chatId || !generationId || !userId)
     return;
-  const chatKey = generationChatKey(eventUserId, chatId);
+  const chatKey = generationChatKey(userId, chatId);
   if (activeGenerationIds.get(chatKey) === generationId)
     activeGenerationIds.delete(chatKey);
-  const commitKey = generationCommitKey(eventUserId, chatId, generationId);
+  const commitKey = generationCommitKey(userId, chatId, generationId);
   const pending = pendingCommits.get(commitKey);
   const hadPendingState = Boolean(pending?.nextState);
   pendingCommits.delete(commitKey);
@@ -5354,7 +5358,7 @@ spindle.on?.("GENERATION_STOPPED", (payload, eventUserId) => {
   const runId = generationRunIds.get(commitKey);
   generationRunIds.delete(commitKey);
   if (runId)
-    patchRunTrace(eventUserId, runId, {
+    patchRunTrace(userId, runId, {
       generationOutcome: "stopped",
       finalReply: typeof payload.content === "string" ? payload.content : null,
       worldStateOutcome: hadPendingState ? "discarded" : "not_used"

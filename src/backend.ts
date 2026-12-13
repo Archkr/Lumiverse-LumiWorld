@@ -1254,7 +1254,7 @@ async function handleInterceptor(
   const contextGenId = extractGenerationId(context);
   const trackedGenId = chatId && userId ? activeGenerationIds.get(generationChatKey(userId, chatId)) : undefined;
   const generationId = contextGenId ?? trackedGenId;
-  if (contextGenId && userId && chatId && !trackedGenId) {
+  if (contextGenId && userId && chatId && trackedGenId !== contextGenId) {
     activeGenerationIds.set(generationChatKey(userId, chatId), contextGenId);
   }
   const generationType = extractGenerationType(context);
@@ -1262,6 +1262,7 @@ async function handleInterceptor(
   const deadlineAt = extractDeadlineAt(context);
   const startedAt = Date.now();
   rememberChatUser(chatId, userId);
+  if (userId && chatId) activeUserChats.set(userId, chatId);
   const settings = await loadSettings(userId);
   const chatNotes = await loadChatNotes(chatId, userId);
   const forcedByUser = chatNotes.forceNextTurn || Boolean(chatNotes.oneShotNote.trim());
@@ -1542,9 +1543,12 @@ async function handleInterceptor(
     }
 
     /* ---------------- Stage derived state & one-shot note commit ---------------- */
-    // Works standalone (Director-only) when worldStateEnabled is true, or when
-    // Jev verified the turn as clean. Deferred to GENERATION_ENDED so cancelled,
-    // failed, or superseded generations cannot move the world.
+    // The Director owns World State and Physical Space updates: whenever the
+    // Director produced a structured patch or thread label (and the note was
+    // not withheld), always commit it regardless of Jev's verification verdict.
+    // Jev's own supplemental state gates only apply when Jev verified clean.
+    // Deferred to GENERATION_ENDED so cancelled, failed, or superseded
+    // generations cannot move the world.
     const effectiveStatePatch: DirectorStatePatch | null = statePatch && !settings.spatialTrackingEnabled
       ? (() => {
         const { space: _dropped, ...rest } = statePatch;
@@ -1552,19 +1556,21 @@ async function handleInterceptor(
       })()
       : statePatch;
 
+    const hasDirectorWorldUpdate = Boolean(effectiveStatePatch || threadLabel);
+    const jevVerifiedClean = !jevRun.enabled || turnTrace.verificationVerdict === "clean";
     const canCommitWorldState = Boolean(
-      settings.worldStateEnabled && chatId && (!jevRun.enabled || turnTrace.verificationVerdict === "clean"),
+      settings.worldStateEnabled && chatId && (hasDirectorWorldUpdate || jevVerifiedClean),
     );
     const shouldUpdateNotes = Boolean(
       chatId && (chatNotes.oneShotNote.trim() || chatNotes.forceNextTurn || chatNotes.turnsSinceDirector > 0),
     );
     let committedState: WorldState | null = null;
     if (canCommitWorldState) {
-      committedState = commitWorldState(worldState, verifyRecords, threadLabel, {
-        gateRecords,
+      committedState = commitWorldState(worldState, jevVerifiedClean ? verifyRecords : [], threadLabel, {
+        gateRecords: jevVerifiedClean ? gateRecords : [],
         directorPatch: effectiveStatePatch,
         activeCharacterName: prepared.characterName,
-        jevUsed: jevRun.enabled,
+        jevUsed: jevRun.enabled && jevVerifiedClean,
       });
       worldState = committedState;
       turnTrace.worldStateAfterJson = jsonText(committedState);
@@ -1858,20 +1864,23 @@ permissionsApi()?.onChanged?.(({ permission, granted }: { permission: string; gr
 (spindle as any).on?.("GENERATION_STARTED", (payload: unknown, eventUserId?: string) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
-  if (!chatId || !generationId || !eventUserId) return;
-  const chatKey = generationChatKey(eventUserId, chatId);
+  const userId = resolveUserId(chatId, eventUserId);
+  if (!chatId || !generationId || !userId) return;
+  const chatKey = generationChatKey(userId, chatId);
   const previous = activeGenerationIds.get(chatKey);
   if (previous && previous !== generationId) {
-    const previousKey = generationCommitKey(eventUserId, chatId, previous);
+    const previousKey = generationCommitKey(userId, chatId, previous);
     const hadPendingState = Boolean(pendingCommits.get(previousKey)?.nextState);
     pendingCommits.delete(previousKey);
+    generationSpatialContexts.delete(previousKey);
     const previousRunId = generationRunIds.get(previousKey);
     generationRunIds.delete(previousKey);
-    if (previousRunId) void patchRunTrace(eventUserId, previousRunId, {
+    if (previousRunId) void patchRunTrace(userId, previousRunId, {
       generationOutcome: "superseded", worldStateOutcome: hadPendingState ? "discarded" : "not_used",
     });
   }
   activeGenerationIds.set(chatKey, generationId);
+  activeUserChats.set(userId, chatId);
 });
 
 /**
@@ -1971,10 +1980,11 @@ async function runBackgroundSpatialSync(options: {
 (spindle as any).on?.("GENERATION_ENDED", (payload: unknown, eventUserId?: string) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
-  if (!chatId || !generationId || !eventUserId) return;
-  const chatKey = generationChatKey(eventUserId, chatId);
+  const userId = resolveUserId(chatId, eventUserId);
+  if (!chatId || !generationId || !userId) return;
+  const chatKey = generationChatKey(userId, chatId);
   if (activeGenerationIds.get(chatKey) === generationId) activeGenerationIds.delete(chatKey);
-  const commitKey = generationCommitKey(eventUserId, chatId, generationId);
+  const commitKey = generationCommitKey(userId, chatId, generationId);
   const pending = pendingCommits.get(commitKey);
   pendingCommits.delete(commitKey);
   const spatialContext = generationSpatialContexts.get(commitKey) ?? null;
@@ -1998,14 +2008,14 @@ async function runBackgroundSpatialSync(options: {
     worldStateOutcome: hasWorldCommit ? (failed ? "discarded" : "saved") : "not_used",
   };
   if (failed) {
-    if (runId) void patchRunTrace(eventUserId, runId, patch);
+    if (runId) void patchRunTrace(userId, runId, patch);
     return;
   }
 
   const triggerBackgroundSync = () => {
     if (replyText && replyText.trim()) {
       void runBackgroundSpatialSync({
-        userId: eventUserId,
+        userId,
         chatId,
         generationId,
         messageId,
@@ -2017,7 +2027,7 @@ async function runBackgroundSpatialSync(options: {
   };
 
   if (!pending) {
-    if (runId) void patchRunTrace(eventUserId, runId, patch);
+    if (runId) void patchRunTrace(userId, runId, patch);
     triggerBackgroundSync();
     return;
   }
@@ -2060,12 +2070,12 @@ async function runBackgroundSpatialSync(options: {
 
   void Promise.all(tasks)
     .then(() => {
-      if (runId) return patchRunTrace(eventUserId, runId, patch);
+      if (runId) return patchRunTrace(userId, runId, patch);
     })
     .then(() => triggerBackgroundSync())
     .catch((error: unknown) => {
       spindle.log.warn(`LumiWorld could not commit post-generation state: ${error instanceof Error ? error.message : String(error)}`);
-      if (runId) void patchRunTrace(eventUserId, runId, { ...patch, worldStateOutcome: hasWorldCommit ? "save_failed" : "not_used" });
+      if (runId) void patchRunTrace(userId, runId, { ...patch, worldStateOutcome: hasWorldCommit ? "save_failed" : "not_used" });
     });
 });
 
@@ -2073,17 +2083,18 @@ async function runBackgroundSpatialSync(options: {
 (spindle as any).on?.("GENERATION_STOPPED", (payload: unknown, eventUserId?: string) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
-  if (!chatId || !generationId || !eventUserId) return;
-  const chatKey = generationChatKey(eventUserId, chatId);
+  const userId = resolveUserId(chatId, eventUserId);
+  if (!chatId || !generationId || !userId) return;
+  const chatKey = generationChatKey(userId, chatId);
   if (activeGenerationIds.get(chatKey) === generationId) activeGenerationIds.delete(chatKey);
-  const commitKey = generationCommitKey(eventUserId, chatId, generationId);
+  const commitKey = generationCommitKey(userId, chatId, generationId);
   const pending = pendingCommits.get(commitKey);
   const hadPendingState = Boolean(pending?.nextState);
   pendingCommits.delete(commitKey);
   generationSpatialContexts.delete(commitKey);
   const runId = generationRunIds.get(commitKey);
   generationRunIds.delete(commitKey);
-  if (runId) void patchRunTrace(eventUserId, runId, {
+  if (runId) void patchRunTrace(userId, runId, {
     generationOutcome: "stopped",
     finalReply: typeof (payload as { content?: unknown }).content === "string" ? (payload as { content: string }).content : null,
     worldStateOutcome: hadPendingState ? "discarded" : "not_used",

@@ -1399,7 +1399,7 @@ function setup(ctx) {
     drawer.setBadge(saveState === "error" ? "Error" : saveState === "saving" ? "Saving" : liveBadgeLabel());
   }
   function currentChatId() {
-    return state?.activeChatId ?? activeChat(ctx).chatId ?? null;
+    return activeChat(ctx).chatId ?? state?.activeChatId ?? null;
   }
   function scheduleChatNotesSave(chatId, patch, delay = 400) {
     chatNotesDraft = { ...chatNotesDraft, ...patch };
@@ -2657,6 +2657,17 @@ function setup(ctx) {
         badge.dataset.tone = "neutral";
         return;
       }
+      if (!draft.enabled) {
+        badge.textContent = "Director is off";
+        badge.dataset.tone = "warning";
+        return;
+      }
+      const directorReady = !!state.permissions.interceptor && canTest() && draft.generationTypes.length > 0;
+      if (!directorReady) {
+        badge.textContent = "Director needs setup";
+        badge.dataset.tone = "warning";
+        return;
+      }
       const chatId = currentChatId();
       if (!chatId) {
         badge.textContent = "Open a chat";
@@ -3694,6 +3705,7 @@ function setup(ctx) {
       if (drawer.root.contains(document.activeElement) && document.activeElement?.matches("input,textarea,select,[role=combobox]")) {
         updateWarnings();
         updateDirectorStatus();
+        updateHeaderStatus();
         updateSaveStatus();
         updateTestButton();
         updateDecisionModels();
@@ -3702,7 +3714,8 @@ function setup(ctx) {
       return;
     }
     if (message.type === "world_state_updated") {
-      if (state && (!state.activeChatId || state.activeChatId === message.chatId)) {
+      const liveChatId = activeChat(ctx).chatId;
+      if (state && (!liveChatId || liveChatId === message.chatId)) {
         state = {
           ...state,
           activeChatId: message.chatId,
@@ -3718,7 +3731,8 @@ function setup(ctx) {
       return;
     }
     if (message.type === "chat_notes_updated") {
-      if (state && (!state.activeChatId || state.activeChatId === message.chatId)) {
+      const liveChatId = activeChat(ctx).chatId;
+      if (state && (!liveChatId || liveChatId === message.chatId)) {
         state = { ...state, activeChatId: message.chatId, chatNotes: message.chatNotes };
         if (!chatNotesSaveTimer) {
           chatNotesDraft = { ...message.chatNotes };
@@ -3796,8 +3810,12 @@ function setup(ctx) {
       showNotice({ tone: "error", text: message.message }, 15000);
     }
   }));
-  cleanups.push(ctx.events.on("CHAT_CHANGED", () => send({ type: "refresh_state" })));
-  cleanups.push(ctx.events.on("CHAT_SWITCHED", () => {
+  cleanups.push(ctx.events.on("CHAT_CHANGED", (payload) => {
+    const id = payload?.chat?.id ?? payload?.chatId;
+    const chatId = typeof id === "string" && id.trim() ? id.trim() : activeChat(ctx).chatId;
+    send({ type: "refresh_state", chatId });
+  }));
+  cleanups.push(ctx.events.on("CHAT_SWITCHED", (payload) => {
     pendingWorldReset = false;
     editingActorId = null;
     worldSectionOpen.clear();
@@ -3805,7 +3823,9 @@ function setup(ctx) {
       clearTimeout(chatNotesSaveTimer);
       chatNotesSaveTimer = null;
     }
-    send({ type: "refresh_state" });
+    const rawId = payload?.chatId;
+    const chatId = rawId === null ? null : typeof rawId === "string" && rawId.trim() ? rawId.trim() : activeChat(ctx).chatId;
+    send({ type: "refresh_state", chatId });
   }));
   send({ type: "ready" });
   render();

@@ -200,17 +200,20 @@ describe("committing gate decisions", () => {
     expect(formatClockMinutes(135)).toBe("2h 15m");
   });
 
-  test("withholds speculative concrete mutations when claim_extraction is confidently false", () => {
+  test("claim_extraction gates Jev's inferred hooks without vetoing explicit Director patches", () => {
     const committed = commitWorldState(defaultWorldState(), [
       record({ gateId: "scene_state_tracking", value: true }),
       record({ gateId: "claim_extraction", value: false }),
       record({ gateId: "scene_state_diff", value: 3, primitive: "score" }),
-    ], "Imagined thread", {
-      directorPatch: { location: "Speculative place", charactersAdd: ["Ghost"] },
+    ], "Harbour chase", {
+      gateRecords: [record({ gateId: "npc_entry_exit", phase: "gate", primitive: "choice", value: "enter_new" })],
+      directorPatch: { location: "North Pier", charactersAdd: ["Ada"] },
     });
-    expect(committed.location).toBeNull();
-    expect(committed.characters).toEqual([]);
-    expect(committed.threads).toEqual([]);
+    expect(committed.location).toBe("North Pier");
+    expect(committed.characters).toEqual(["Ada"]);
+    expect(committed.threads.map((t) => t.label)).toEqual(["Harbour chase"]);
+    // Jev's inferred npc_entry_exit hook is withheld by claim_extraction: false.
+    expect(committed.hooks).toEqual([]);
     expect(committed.tension).toBe(1);
   });
 
@@ -293,7 +296,7 @@ describe("committing gate decisions", () => {
     expect(committed.space.actors).toHaveLength(2);
   });
 
-  test("still applies Director state_patch when scene_state_tracking falls back and keeps spatial updates when scene_state_tracking is false", () => {
+  test("always applies Director state_patch, spatial blocking, and thread_label even when Jev scene_state_tracking falls back or says false", () => {
     const fallbackCommitted = commitWorldState(
       defaultWorldState(),
       [record({ gateId: "scene_state_tracking", value: true, usedFallback: true })],
@@ -312,22 +315,24 @@ describe("committing gate decisions", () => {
     expect(fallbackCommitted.threads.map((t) => t.label)).toEqual(["Harbor chase"]);
     expect(fallbackCommitted.space.actors).toHaveLength(1);
 
-    const spatialOnly = commitWorldState(
+    const jevSaidFalse = commitWorldState(
       defaultWorldState(),
       [record({ gateId: "scene_state_tracking", value: false })],
       "Harbor chase",
       {
         jevUsed: true,
         directorPatch: {
+          location: "Orsay City Plaza",
           tensionDelta: 2,
           space: { actorsUpsert: [{ name: "Steven", zone: "plaza center", posture: "crouching" }] },
         },
       },
     );
-    expect(spatialOnly.tension).toBe(0);
-    expect(spatialOnly.threads).toHaveLength(0);
-    expect(spatialOnly.space.actors).toHaveLength(1);
-    expect(spatialOnly.space.actors[0]!.posture).toBe("crouching");
+    expect(jevSaidFalse.location).toBe("Orsay City Plaza");
+    expect(jevSaidFalse.tension).toBe(2);
+    expect(jevSaidFalse.threads.map((t) => t.label)).toEqual(["Harbor chase"]);
+    expect(jevSaidFalse.space.actors).toHaveLength(1);
+    expect(jevSaidFalse.space.actors[0]!.posture).toBe("crouching");
   });
 });
 

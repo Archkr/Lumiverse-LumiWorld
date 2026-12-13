@@ -949,7 +949,6 @@ export function commitWorldState(
   const npcEntryChoice = readChoice(allRecords, "npc_entry_exit");
   const lifecycle = readChoice(allRecords, "thread_lifecycle");
 
-  const sceneTrackingExplicitlyNo = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === false);
   const sceneTrackingExplicitlyYes = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === true);
 
   const allowJevStateMutations = !jevUsed
@@ -958,19 +957,17 @@ export function commitWorldState(
       ? sceneTrackingExplicitlyYes
       : Boolean(tensionScore !== null || relationshipScore !== null || clockChoice || npcEntryChoice || lifecycle);
 
-  // Explicit structured patches from the Director apply unless Jev's
-  // scene_state_tracking confidently ruled out any scene change. Spatial
-  // patches always reconcile physical movements from the latest exchange.
-  const allowDirectorPatch = Boolean(directorPatch && !sceneTrackingExplicitlyNo);
-  const allowSpatialOnly = Boolean(directorPatch?.space && sceneTrackingExplicitlyNo);
+  // Jev's `claim_extraction` only gates Jev's own inferred mutations (not explicit Director patches).
+  const allowJevConcreteClaims = claimExtracted !== false;
 
-  // When claim_extraction is enabled and confidently returns false ("purely
-  // atmospheric, commits nothing"), withhold speculative concrete mutations.
-  const allowConcreteClaims = claimExtracted !== false;
-
-  if (allowDirectorPatch && directorPatch && allowConcreteClaims) {
+  // The Director owns the World State ledger and Physical Space: explicit
+  // structured patches from the Director ALWAYS apply (subject only to the
+  // user's manual locks), never vetoed by Jev's scene_state_tracking or
+  // claim_extraction gates.
+  if (directorPatch) {
     if (directorPatch.location !== undefined) patch.location = directorPatch.location;
     if (directorPatch.dangerDelta) patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
+    if (directorPatch.tensionDelta) patch.tension = clampLevel(state.tension + directorPatch.tensionDelta, state.tension);
     if (directorPatch.charactersAdd?.length) patch.charactersAdd = directorPatch.charactersAdd;
     if (directorPatch.charactersRemove?.length) patch.charactersRemove = directorPatch.charactersRemove;
     if (directorPatch.hookAdd) patch.hook = { label: directorPatch.hookAdd, stale: false };
@@ -987,21 +984,16 @@ export function commitWorldState(
     if (directorPatch.space) {
       patch.spatialPatch = directorPatch.space;
     }
-  } else if (allowSpatialOnly && directorPatch?.space && allowConcreteClaims) {
-    patch.spatialPatch = directorPatch.space;
   }
 
-  if (allowJevStateMutations || allowDirectorPatch) {
-    // Apply tension as a true additive delta (Jev 0..4 score centered at 2, or Director delta).
-    if (allowJevStateMutations && tensionScore !== null) {
+  // Optional supplemental mutations from Jev gates fill in only what the Director did not set.
+  if (allowJevStateMutations) {
+    if (patch.tension === undefined && tensionScore !== null) {
       const delta = Math.round(tensionScore - 2);
       if (delta !== 0) patch.tension = clampLevel(state.tension + delta, state.tension);
-    } else if (allowDirectorPatch && directorPatch?.tensionDelta) {
-      patch.tension = clampLevel(state.tension + directorPatch.tensionDelta, state.tension);
     }
 
-    // Apply Jev relationship delta to a named NPC when known (Director patch or active character).
-    if (allowJevStateMutations && relationshipScore !== null && !patch.relationship) {
+    if (!patch.relationship && relationshipScore !== null) {
       const delta = Math.round(relationshipScore - 2);
       if (delta !== 0) {
         const target = cleanLabel(extras.activeCharacterName) || "scene";
@@ -1009,24 +1001,21 @@ export function commitWorldState(
       }
     }
 
-    // Apply pre-Director `time_clock` when Director did not specify an exact minute advance.
-    if (allowJevStateMutations && clockChoice && !patch.clockAdvanceMinutes) {
+    if (!patch.clockAdvanceMinutes && clockChoice) {
       const minutes = CLOCK_MINUTES[clockChoice] ?? 0;
       if (minutes > 0) patch.clockAdvanceMinutes = minutes;
     }
 
-    // Apply pre-Director `npc_entry_exit` hook only if concrete claims are permitted and no hook was already set.
-    if (allowJevStateMutations && allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
+    if (allowJevConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
       patch.hook = { label: "A new character has entered the scene", stale: false };
     }
   }
 
   const label = validateThreadLabel(threadLabel);
-  if (label && allowConcreteClaims && !sceneTrackingExplicitlyNo) {
-    // When `thread_lifecycle` is enabled and answered, follow its exact status;
-    // otherwise (including default Jev Core where `thread_lifecycle` is off),
-    // treat a valid Director `thread_label` as an open thread.
-    const status = lifecycle ? THREAD_STATUS[lifecycle] : (allowJevStateMutations || allowDirectorPatch || !jevUsed ? "open" : undefined);
+  if (label) {
+    // When Jev's `thread_lifecycle` is enabled and answered, follow its exact
+    // status; otherwise treat a valid Director `thread_label` as an open thread.
+    const status = lifecycle ? THREAD_STATUS[lifecycle] : "open";
     if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
       patch.thread = { label, status };
     }

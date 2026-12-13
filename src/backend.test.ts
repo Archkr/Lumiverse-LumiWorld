@@ -1495,4 +1495,93 @@ describe("v0.6 cache-friendly injection, World State ledger, per-chat notes, and
       (globalThis as any).spindle.generate.raw = origRaw;
     }
   });
+
+  test("does not let a leftover stale generationId block future World State commits when context carries the new generationId", async () => {
+    stored.set("global/settings.json", { ...baseSettings, worldStateEnabled: true });
+    // Simulate a previous generation that started and never emitted GENERATION_ENDED/STOPPED.
+    beginGeneration("chat-stale-gen", "gen-abandoned", "user-v6");
+    // Now a fresh turn runs whose interceptor context carries the new generationId directly.
+    await interceptor!(
+      [
+        { role: "system", content: "Base system" },
+        { role: "user", content: "We step into the courtyard.", __isChatHistory: true },
+      ],
+      { chatId: "chat-stale-gen", userId: "user-v6", generationId: "gen-fresh", generationType: "normal" },
+    );
+    emitEvent("GENERATION_ENDED", {
+      generationId: "gen-fresh",
+      chatId: "chat-stale-gen",
+      messageId: "msg-fresh",
+      content: "The fountain echoes in the quiet courtyard.",
+    }, "user-v6");
+    await new Promise((r) => setTimeout(r, 10));
+
+    const doc = stored.get("chats/chat-stale-gen/world.json") as any;
+    expect(doc?.state?.turn).toBe(1);
+    expect(sent.some((m) => m.type === "world_state_updated" && m.chatId === "chat-stale-gen" && m.worldState.turn === 1)).toBe(true);
+  });
+
+  test("commits Director state_patch and spatial_patch even when Jev verification is unverified or scene_state_tracking says false", async () => {
+    stored.set("global/settings.json", {
+      ...baseSettings,
+      worldStateEnabled: true,
+      spatialTrackingEnabled: true,
+      jev: {
+        ...DEFAULT_SETTINGS.jev,
+        enabled: true,
+        connectionId: "decision-1",
+        gatePolicy: { continuity_guard: { fallback: "accept" } },
+      },
+    });
+    const origRaw = (globalThis as any).spindle.generate.raw;
+    const origEval = (globalThis as any).spindle.decisions.evaluate;
+    (globalThis as any).spindle.generate.raw = async () => ({
+      content: JSON.stringify({
+        director_note: "Have the rain intensify across the courtyard.",
+        thread_label: "Courtyard standoff",
+        state_patch: { location: "Stone Courtyard", danger_delta: 1, tension_delta: 1, characters_add: ["Rook"] },
+        spatial_patch: { actors_upsert: [{ name: "Rook", zone: "fountain rim", posture: "crouched" }] },
+      }),
+    });
+    (globalThis as any).spindle.decisions.evaluate = async (input: any) => {
+      const answers: Record<string, any> = {};
+      for (const gateId of Object.keys(input.questions ?? {})) {
+        if (gateId === "smart_trigger") answers[gateId] = { type: "noul", noul: 0.95 };
+        else if (gateId === "continuity_guard") answers[gateId] = { type: "choice", choice: "uncertain", probabilities: { uncertain: 0.9 }, confidence: 0.9 };
+        else if (gateId === "scene_state_tracking") answers[gateId] = { type: "noul", noul: 0.05 };
+        else if (gateId === "player_agency") answers[gateId] = { type: "noul", noul: 0.05 };
+        else answers[gateId] = { type: "choice", choice: "clean", probabilities: { clean: 0.95 }, confidence: 0.95 };
+      }
+      return { model: "jev-test", answers, usage: { input_tokens: 10, output_tokens: 2 } };
+    };
+    try {
+      beginGeneration("chat-jev-noveto", "gen-noveto", "user-v6");
+      await interceptor!(
+        [
+          { role: "system", content: "Base system" },
+          { role: "user", content: "I step into the courtyard.", __isChatHistory: true },
+        ],
+        { chatId: "chat-jev-noveto", userId: "user-v6", generationId: "gen-noveto", generationType: "normal" },
+      );
+      emitEvent("GENERATION_ENDED", {
+        generationId: "gen-noveto",
+        chatId: "chat-jev-noveto",
+        messageId: "msg-noveto",
+        content: "Rain sweeps over the stone courtyard.",
+      }, "user-v6");
+      await new Promise((r) => setTimeout(r, 15));
+
+      const doc = stored.get("chats/chat-jev-noveto/world.json") as any;
+      expect(doc?.state?.turn).toBe(1);
+      expect(doc?.state?.location).toBe("Stone Courtyard");
+      expect(doc?.state?.danger).toBe(1);
+      expect(doc?.state?.tension).toBe(1);
+      expect(doc?.state?.characters).toEqual(["Rook"]);
+      expect(doc?.state?.threads?.[0]?.label).toBe("Courtyard standoff");
+      expect(doc?.state?.space?.actors?.[0]?.zone).toBe("fountain rim");
+    } finally {
+      (globalThis as any).spindle.generate.raw = origRaw;
+      (globalThis as any).spindle.decisions.evaluate = origEval;
+    }
+  });
 });

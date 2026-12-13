@@ -746,7 +746,8 @@ describe("drawer views", () => {
       settings: settings({ enabled: true, jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }),
     }));
     const status = () => harness.root.querySelector<HTMLElement>("[data-lw-header-status]")!;
-    expect(status().textContent).toBe("Ready · awaiting first turn");
+    // Director has no connection selected yet, so World surfaces that honestly instead of claiming Ready.
+    expect(status().textContent).toBe("Director needs setup");
     harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     expect(status().textContent).toBe("Setup needed");
     harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
@@ -1387,6 +1388,28 @@ describe("v0.6 World tab, per-chat notes, injection controls, and Jev presets", 
     zoneInput.value = "Bay Window";
     zoneInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.addZone === "Bay Window")).toBe(true);
+    harness.destroy();
+  });
+
+  test("applies world_state_updated for the live chat even when cached state.activeChatId was stale", () => {
+    // Active chat reported by host is "chat-1", while cached backend state still held "chat-old".
+    const harness = mount(makeState({
+      activeChatId: "chat-old",
+      settings: settings({ enabled: true, connectionId: "conn-1" }),
+    }));
+    harness.push({
+      type: "world_state_updated",
+      chatId: "chat-1",
+      checkpointCount: 1,
+      worldState: {
+        version: 2, turn: 1, location: "Orsay City Plaza", danger: 1, tension: 2,
+        characters: ["Ninetales"], hooks: [], threads: [], offscreenPressures: [], relationships: [],
+        space: { layoutNotes: "", zones: ["plaza center"], actors: [], objects: [] },
+        clockMinutes: 0, lockedFields: {}, updatedAt: 42,
+      },
+    });
+    expect(harness.root.querySelector<HTMLInputElement>("[data-lw-world-location]")?.value).toBe("Orsay City Plaza");
+    expect(harness.root.querySelector<HTMLElement>("[data-lw-header-status]")?.textContent).toBe("Turn 1 · 1 checkpoint");
     harness.destroy();
   });
 });
