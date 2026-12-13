@@ -1488,7 +1488,7 @@ async function handleInterceptor(
         };
         if (repaired.directive) {
           directive = repaired.directive;
-          threadLabel = repaired.threadLabel;
+          threadLabel = repaired.threadLabel ?? threadLabel;
           statePatch = repaired.statePatch ?? statePatch;
           emitTurnPhase(userId, chatId, "verifying", "Rechecking repaired note…");
           const recheck = await runGatePhase("verify", {

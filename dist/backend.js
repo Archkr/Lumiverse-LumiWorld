@@ -968,7 +968,7 @@ function buildControllerMessages(settings, snapshot, context) {
     systemParts.push('Optional scene-state ledger update: when returning JSON, you may also include an optional "state_patch" object with only the fields that genuinely changed this turn: {"location":"optional place","danger_delta":-1|0|1,"tension_delta":-2..2,"characters_add":["NPC"],"characters_remove":["NPC"],"hook_add":"optional short open hook","hook_resolve":"optional resolved hook","pressure_add":"optional offscreen pressure","pressure_resolve":"optional resolved pressure","relationship_delta":{"character":"NPC","delta":-2..2},"clock_advance_minutes":0}. Omit unchanged fields or omit state_patch entirely if nothing persisted changed.');
   }
   if (includeSpatialSchema) {
-    systemParts.push(`Optional physical-space reconciliation: inside "state_patch.space" (or top-level "spatial_patch"), reconcile any physical layout, character positions, postures, facing/proximity, or held items established in the latest assistant reply and latest player action (including ${identity.userName}): {"layout_notes":"room geometry/exits/barriers","zones_add":["desk","doorway"],"zones_replace":["optional new room zones when moving rooms"],"actors_upsert":[{"name":"Character","zone":"desk","posture":"sitting on edge","orientation":"facing ${identity.userName} across room","holding":"lantern"}],"actors_remove":["Departed NPC"],"objects_upsert":[{"name":"brass lantern","zone":"desk","state":"lit"}],"objects_remove":["removed prop"]}. Only include fields that changed or were newly established; never teleport a character who did not move.`);
+    systemParts.push(`Optional physical-space reconciliation: when returning JSON, you may also include a top-level "spatial_patch" object (or "state_patch.space") reconciling any room layout, character positions, postures, facing/proximity, or held items established in the latest assistant reply and latest player action (including ${identity.userName}): {"layout_notes":"room geometry/exits/barriers","zones_add":["desk","doorway"],"zones_replace":["optional new room zones when moving rooms"],"actors_upsert":[{"name":"Character","zone":"desk","posture":"sitting on edge","orientation":"facing ${identity.userName} across room","holding":"lantern"}],"actors_remove":["Departed NPC"],"objects_upsert":[{"name":"brass lantern","zone":"desk","state":"lit"}],"objects_remove":["removed prop"]}. Only include fields that changed or were newly established; never teleport a character who did not move. Make sure every JSON brace and bracket is closed.`);
   }
   const renderedSystem = systemParts.join(`
 
@@ -1017,7 +1017,66 @@ ${rejectedSwipe.slice(0, 2000)}`);
 function stripCodeFence(value) {
   const trimmed = value.trim();
   const match = trimmed.match(/^```(?:json|text)?\s*([\s\S]*?)\s*```$/i);
-  return (match ? match[1] : trimmed).trim();
+  if (match)
+    return match[1].trim();
+  const openOnly = trimmed.match(/^```(?:json|text)?\s*([\s\S]*)$/i);
+  return (openOnly ? openOnly[1] : trimmed).trim();
+}
+function tryRepairJsonObject(text) {
+  const start = text.indexOf("{");
+  if (start === -1)
+    return null;
+  const slice = text.slice(start).trim();
+  if (!slice.startsWith("{"))
+    return null;
+  const stack = [];
+  let inString = false;
+  let escaped = false;
+  let lastBalancedEnd = -1;
+  for (let i = 0;i < slice.length; i += 1) {
+    const ch = slice[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      stack.push("}");
+    } else if (ch === "[") {
+      stack.push("]");
+    } else if (ch === "}" || ch === "]") {
+      if (stack.length && stack[stack.length - 1] === ch) {
+        stack.pop();
+        if (stack.length === 0) {
+          lastBalancedEnd = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  const candidate = lastBalancedEnd > 0 ? slice.slice(0, lastBalancedEnd) : (() => {
+    let repaired = slice;
+    if (inString)
+      repaired += '"';
+    repaired = repaired.replace(/,\s*$/, "");
+    while (stack.length)
+      repaired += stack.pop();
+    return repaired;
+  })();
+  const cleaned = candidate.replace(/,\s*([}\]])/g, "$1");
+  try {
+    const parsed = JSON.parse(cleaned);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 function findJsonObject(value) {
   const stripped = stripCodeFence(value);
@@ -1025,13 +1084,12 @@ function findJsonObject(value) {
     return JSON.parse(stripped);
   } catch {
     const match = stripped.match(/\{[\s\S]*\}/);
-    if (!match)
-      return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch {
-      return null;
+    if (match) {
+      try {
+        return JSON.parse(match[0]);
+      } catch {}
     }
+    return tryRepairJsonObject(stripped);
   }
 }
 function normalizeDirectiveText(value) {
@@ -1270,9 +1328,11 @@ function parseSpatialPatchObject(candidate) {
       const orientation = cleanShortPatchText(rec.orientation ?? rec.facing ?? rec.proximity, 140);
       if (orientation !== undefined)
         entry.orientation = orientation;
-      const holding = cleanShortPatchText(rec.holding ?? rec.contact ?? rec.carrying, 120);
-      if (holding !== undefined)
-        entry.holding = holding;
+      const rawHolding = rec.holding ?? rec.contact ?? rec.carrying;
+      if (typeof rawHolding === "string") {
+        const cleanedHolding = rawHolding.replace(/\s+/g, " ").trim().slice(0, 120);
+        entry.holding = /^none$/i.test(cleanedHolding) ? "" : cleanedHolding;
+      }
       actors.push(entry);
       if (actors.length >= 16)
         break;
@@ -1716,7 +1776,7 @@ var GATE_CATALOG = withCore([
     soften: "Keep the directive but reduce its force",
     drop_claim: "Drop the offending claim and keep the rest"
   }, "accept", "accept", "soften"),
-  noul("scene_state_tracking", "Scene state tracking", "state_accuracy", "verify", "Does the draft directive change the scene's location, danger level, tension, active characters, or unresolved hooks in a way worth persisting for the next turn?", "Decides whether the derived scene state needs updating, so later turns inherit an accurate world model.", {
+  noul("scene_state_tracking", "Scene state tracking", "state_accuracy", "verify", "Does the draft directive change the scene's location, physical positions or postures, danger level, tension, active characters, or unresolved hooks in a way worth persisting for the next turn?", "Decides whether the derived scene state needs updating, so later turns inherit an accurate world model.", {
     true: "The directive changes at least one tracked scene state field",
     false: "The scene state is unchanged by this directive"
   }, "none"),
@@ -3300,66 +3360,72 @@ function commitWorldState(state, records, threadLabel, extras = {}) {
   const clockChoice = readChoice(allRecords, "time_clock");
   const npcEntryChoice = readChoice(allRecords, "npc_entry_exit");
   const lifecycle = readChoice(allRecords, "thread_lifecycle");
-  const allowStateUpdate = !jevUsed ? Boolean(directorPatch || validateThreadLabel(threadLabel)) : sceneChanged ? sceneChanged.value === true && !sceneChanged.usedFallback : Boolean(tensionScore !== null || relationshipScore !== null || clockChoice || npcEntryChoice || lifecycle || directorPatch);
+  const sceneTrackingExplicitlyNo = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === false);
+  const sceneTrackingExplicitlyYes = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === true);
+  const allowJevStateMutations = !jevUsed ? false : sceneChanged ? sceneTrackingExplicitlyYes : Boolean(tensionScore !== null || relationshipScore !== null || clockChoice || npcEntryChoice || lifecycle);
+  const allowDirectorPatch = Boolean(directorPatch && !sceneTrackingExplicitlyNo);
+  const allowSpatialOnly = Boolean(directorPatch?.space && sceneTrackingExplicitlyNo);
   const allowConcreteClaims = claimExtracted !== false;
-  if (allowStateUpdate) {
-    if (directorPatch && allowConcreteClaims) {
-      if (directorPatch.location !== undefined)
-        patch.location = directorPatch.location;
-      if (directorPatch.dangerDelta)
-        patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
-      if (directorPatch.charactersAdd?.length)
-        patch.charactersAdd = directorPatch.charactersAdd;
-      if (directorPatch.charactersRemove?.length)
-        patch.charactersRemove = directorPatch.charactersRemove;
-      if (directorPatch.hookAdd)
-        patch.hook = { label: directorPatch.hookAdd, stale: false };
-      if (directorPatch.hookResolve)
-        patch.hookResolve = directorPatch.hookResolve;
-      if (directorPatch.pressureAdd)
-        patch.pressure = { label: directorPatch.pressureAdd, status: "active" };
-      if (directorPatch.pressureResolve)
-        patch.pressure = { label: directorPatch.pressureResolve, status: "resolved" };
-      if (directorPatch.clockAdvanceMinutes)
-        patch.clockAdvanceMinutes = directorPatch.clockAdvanceMinutes;
-      if (directorPatch.relationshipDelta) {
-        patch.relationship = {
-          character: directorPatch.relationshipDelta.character,
-          stance: directorPatch.relationshipDelta.delta
-        };
-      }
-      if (directorPatch.space) {
-        patch.spatialPatch = directorPatch.space;
-      }
+  if (allowDirectorPatch && directorPatch && allowConcreteClaims) {
+    if (directorPatch.location !== undefined)
+      patch.location = directorPatch.location;
+    if (directorPatch.dangerDelta)
+      patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
+    if (directorPatch.charactersAdd?.length)
+      patch.charactersAdd = directorPatch.charactersAdd;
+    if (directorPatch.charactersRemove?.length)
+      patch.charactersRemove = directorPatch.charactersRemove;
+    if (directorPatch.hookAdd)
+      patch.hook = { label: directorPatch.hookAdd, stale: false };
+    if (directorPatch.hookResolve)
+      patch.hookResolve = directorPatch.hookResolve;
+    if (directorPatch.pressureAdd)
+      patch.pressure = { label: directorPatch.pressureAdd, status: "active" };
+    if (directorPatch.pressureResolve)
+      patch.pressure = { label: directorPatch.pressureResolve, status: "resolved" };
+    if (directorPatch.clockAdvanceMinutes)
+      patch.clockAdvanceMinutes = directorPatch.clockAdvanceMinutes;
+    if (directorPatch.relationshipDelta) {
+      patch.relationship = {
+        character: directorPatch.relationshipDelta.character,
+        stance: directorPatch.relationshipDelta.delta
+      };
     }
-    if (tensionScore !== null) {
+    if (directorPatch.space) {
+      patch.spatialPatch = directorPatch.space;
+    }
+  } else if (allowSpatialOnly && directorPatch?.space && allowConcreteClaims) {
+    patch.spatialPatch = directorPatch.space;
+  }
+  if (allowJevStateMutations || allowDirectorPatch) {
+    if (allowJevStateMutations && tensionScore !== null) {
       const delta = Math.round(tensionScore - 2);
       if (delta !== 0)
         patch.tension = clampLevel(state.tension + delta, state.tension);
-    } else if (directorPatch?.tensionDelta) {
+    } else if (allowDirectorPatch && directorPatch?.tensionDelta) {
       patch.tension = clampLevel(state.tension + directorPatch.tensionDelta, state.tension);
     }
-    if (relationshipScore !== null && !patch.relationship) {
+    if (allowJevStateMutations && relationshipScore !== null && !patch.relationship) {
       const delta = Math.round(relationshipScore - 2);
       if (delta !== 0) {
         const target = cleanLabel(extras.activeCharacterName) || "scene";
         patch.relationship = { character: target, stance: delta };
       }
     }
-    if (clockChoice && !patch.clockAdvanceMinutes) {
+    if (allowJevStateMutations && clockChoice && !patch.clockAdvanceMinutes) {
       const minutes = CLOCK_MINUTES[clockChoice] ?? 0;
       if (minutes > 0)
         patch.clockAdvanceMinutes = minutes;
     }
-    if (allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
+    if (allowJevStateMutations && allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
       patch.hook = { label: "A new character has entered the scene", stale: false };
     }
-    const label = validateThreadLabel(threadLabel);
-    if (label && allowConcreteClaims) {
-      const status = lifecycle ? THREAD_STATUS[lifecycle] : !jevUsed ? "open" : undefined;
-      if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
-        patch.thread = { label, status };
-      }
+  }
+  const label = validateThreadLabel(threadLabel);
+  if (label && allowConcreteClaims && !sceneTrackingExplicitlyNo) {
+    const status = lifecycle ? THREAD_STATUS[lifecycle] : allowJevStateMutations || allowDirectorPatch || !jevUsed ? "open" : undefined;
+    if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
+      patch.thread = { label, status };
     }
   }
   if (Object.keys(patch).length === 0) {
@@ -4782,7 +4848,7 @@ async function handleInterceptor(messages, context) {
         };
         if (repaired.directive) {
           directive = repaired.directive;
-          threadLabel = repaired.threadLabel;
+          threadLabel = repaired.threadLabel ?? threadLabel;
           statePatch = repaired.statePatch ?? statePatch;
           emitTurnPhase(userId, chatId, "verifying", "Rechecking repaired note\u2026");
           const recheck = await runGatePhase("verify", {

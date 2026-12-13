@@ -588,7 +588,7 @@ export const GATE_CATALOG: readonly GateDefinition[] = withCore([
     "Scene state tracking",
     "state_accuracy",
     "verify",
-    "Does the draft directive change the scene's location, danger level, tension, active characters, or unresolved hooks in a way worth persisting for the next turn?",
+    "Does the draft directive change the scene's location, physical positions or postures, danger level, tension, active characters, or unresolved hooks in a way worth persisting for the next turn?",
     "Decides whether the derived scene state needs updating, so later turns inherit an accurate world model.",
     {
       true: "The directive changes at least one tracked scene state field",

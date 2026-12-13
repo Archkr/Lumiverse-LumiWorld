@@ -256,6 +256,79 @@ describe("committing gate decisions", () => {
     expect(committed.turn).toBe(1);
     expect(committed.tension).toBe(0);
   });
+
+  test("commits Director state_patch, spatial blocking, and thread_label under Jev Core gates", () => {
+    const committed = commitWorldState(
+      defaultWorldState(),
+      [
+        // Default Core Jev preset: scene_state_tracking enabled, thread_lifecycle disabled.
+        record({ gateId: "scene_state_tracking", value: true, probability: 0.92 }),
+      ],
+      "Orsay City plaza ambush",
+      {
+        jevUsed: true,
+        directorPatch: {
+          dangerDelta: 1,
+          tensionDelta: 1,
+          charactersAdd: ["Ninetales"],
+          hookAdd: "Riot drops to block the harbor escape route",
+          space: {
+            layoutNotes: "Open cobblestone plaza outside the mall's glass doors",
+            actorsUpsert: [
+              { name: "Steven", zone: "plaza center", posture: "standing", holding: "Poké Ball belt" },
+              { name: "Ninja Riot", zone: "harbor steps top", posture: "landing from overhang", holding: "" },
+            ],
+          },
+        },
+      },
+    );
+    expect(committed.danger).toBe(1);
+    expect(committed.tension).toBe(1);
+    expect(committed.characters).toEqual(["Ninetales"]);
+    expect(committed.hooks.map((h) => h.label)).toContain("Riot drops to block the harbor escape route");
+    expect(committed.threads.map((t) => t.label)).toEqual(["Orsay City plaza ambush"]);
+    expect(committed.threads[0]!.status).toBe("open");
+    expect(committed.space.layoutNotes).toContain("Open cobblestone plaza");
+    expect(committed.space.zones).toEqual(["plaza center", "harbor steps top"]);
+    expect(committed.space.actors).toHaveLength(2);
+  });
+
+  test("still applies Director state_patch when scene_state_tracking falls back and keeps spatial updates when scene_state_tracking is false", () => {
+    const fallbackCommitted = commitWorldState(
+      defaultWorldState(),
+      [record({ gateId: "scene_state_tracking", value: true, usedFallback: true })],
+      "Harbor chase",
+      {
+        jevUsed: true,
+        directorPatch: {
+          tensionDelta: 1,
+          charactersAdd: ["Ninetales"],
+          space: { actorsUpsert: [{ name: "Steven", zone: "plaza center", posture: "standing" }] },
+        },
+      },
+    );
+    expect(fallbackCommitted.tension).toBe(1);
+    expect(fallbackCommitted.characters).toEqual(["Ninetales"]);
+    expect(fallbackCommitted.threads.map((t) => t.label)).toEqual(["Harbor chase"]);
+    expect(fallbackCommitted.space.actors).toHaveLength(1);
+
+    const spatialOnly = commitWorldState(
+      defaultWorldState(),
+      [record({ gateId: "scene_state_tracking", value: false })],
+      "Harbor chase",
+      {
+        jevUsed: true,
+        directorPatch: {
+          tensionDelta: 2,
+          space: { actorsUpsert: [{ name: "Steven", zone: "plaza center", posture: "crouching" }] },
+        },
+      },
+    );
+    expect(spatialOnly.tension).toBe(0);
+    expect(spatialOnly.threads).toHaveLength(0);
+    expect(spatialOnly.space.actors).toHaveLength(1);
+    expect(spatialOnly.space.actors[0]!.posture).toBe("crouching");
+  });
 });
 
 describe("state projection", () => {

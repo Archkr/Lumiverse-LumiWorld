@@ -1563,7 +1563,7 @@ export function buildControllerMessages(
   }
   if (includeSpatialSchema) {
     systemParts.push(
-      `Optional physical-space reconciliation: inside "state_patch.space" (or top-level "spatial_patch"), reconcile any physical layout, character positions, postures, facing/proximity, or held items established in the latest assistant reply and latest player action (including ${identity.userName}): {"layout_notes":"room geometry/exits/barriers","zones_add":["desk","doorway"],"zones_replace":["optional new room zones when moving rooms"],"actors_upsert":[{"name":"Character","zone":"desk","posture":"sitting on edge","orientation":"facing ${identity.userName} across room","holding":"lantern"}],"actors_remove":["Departed NPC"],"objects_upsert":[{"name":"brass lantern","zone":"desk","state":"lit"}],"objects_remove":["removed prop"]}. Only include fields that changed or were newly established; never teleport a character who did not move.`,
+      `Optional physical-space reconciliation: when returning JSON, you may also include a top-level "spatial_patch" object (or "state_patch.space") reconciling any room layout, character positions, postures, facing/proximity, or held items established in the latest assistant reply and latest player action (including ${identity.userName}): {"layout_notes":"room geometry/exits/barriers","zones_add":["desk","doorway"],"zones_replace":["optional new room zones when moving rooms"],"actors_upsert":[{"name":"Character","zone":"desk","posture":"sitting on edge","orientation":"facing ${identity.userName} across room","holding":"lantern"}],"actors_remove":["Departed NPC"],"objects_upsert":[{"name":"brass lantern","zone":"desk","state":"lit"}],"objects_remove":["removed prop"]}. Only include fields that changed or were newly established; never teleport a character who did not move. Make sure every JSON brace and bracket is closed.`,
     );
   }
   const renderedSystem = systemParts.join("\n\n");
@@ -1597,12 +1597,78 @@ export function buildControllerMessages(
 function stripCodeFence(value: string): string {
   const trimmed = value.trim();
   const match = trimmed.match(/^```(?:json|text)?\s*([\s\S]*?)\s*```$/i);
-  return (match ? match[1] : trimmed).trim();
+  if (match) return match[1]!.trim();
+  // Also unwrap an opening fence whose closing ``` was truncated by the model.
+  const openOnly = trimmed.match(/^```(?:json|text)?\s*([\s\S]*)$/i);
+  return (openOnly ? openOnly[1]! : trimmed).trim();
 }
 
 function extractFirstCodeFence(value: string): string | null {
   const match = value.match(/```(?:json|text)?\s*([\s\S]*?)\s*```/i);
   return match ? match[1].trim() : null;
+}
+
+/**
+ * Recovers JSON objects that are valid except for trailing commas or missing
+ * closing brackets/braces (a common LLM error on nested `state_patch` payloads).
+ */
+function tryRepairJsonObject(text: string): unknown | null {
+  const start = text.indexOf("{");
+  if (start === -1) return null;
+  const slice = text.slice(start).trim();
+  if (!slice.startsWith("{")) return null;
+
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let lastBalancedEnd = -1;
+
+  for (let i = 0; i < slice.length; i += 1) {
+    const ch = slice[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      stack.push("}");
+    } else if (ch === "[") {
+      stack.push("]");
+    } else if (ch === "}" || ch === "]") {
+      if (stack.length && stack[stack.length - 1] === ch) {
+        stack.pop();
+        if (stack.length === 0) {
+          lastBalancedEnd = i + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  const candidate = lastBalancedEnd > 0
+    ? slice.slice(0, lastBalancedEnd)
+    : (() => {
+      let repaired = slice;
+      if (inString) repaired += '"';
+      repaired = repaired.replace(/,\s*$/, "");
+      while (stack.length) repaired += stack.pop()!;
+      return repaired;
+    })();
+
+  const cleaned = candidate.replace(/,\s*([}\]])/g, "$1");
+  try {
+    const parsed = JSON.parse(cleaned);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function findJsonObject(value: string): unknown | null {
@@ -1611,12 +1677,14 @@ function findJsonObject(value: string): unknown | null {
     return JSON.parse(stripped);
   } catch {
     const match = stripped.match(/\{[\s\S]*\}/);
-    if (!match) return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch {
-      return null;
+    if (match) {
+      try {
+        return JSON.parse(match[0]);
+      } catch {
+        // Fall through to balanced-delimiter repair.
+      }
     }
+    return tryRepairJsonObject(stripped);
   }
 }
 
@@ -1849,8 +1917,11 @@ export function parseSpatialPatchObject(candidate: unknown): SpatialPatch | null
       if (posture !== undefined) entry.posture = posture;
       const orientation = cleanShortPatchText(rec.orientation ?? rec.facing ?? rec.proximity, 140);
       if (orientation !== undefined) entry.orientation = orientation;
-      const holding = cleanShortPatchText(rec.holding ?? rec.contact ?? rec.carrying, 120);
-      if (holding !== undefined) entry.holding = holding;
+      const rawHolding = rec.holding ?? rec.contact ?? rec.carrying;
+      if (typeof rawHolding === "string") {
+        const cleanedHolding = rawHolding.replace(/\s+/g, " ").trim().slice(0, 120);
+        entry.holding = /^none$/i.test(cleanedHolding) ? "" : cleanedHolding;
+      }
       actors.push(entry);
       if (actors.length >= 16) break;
     }

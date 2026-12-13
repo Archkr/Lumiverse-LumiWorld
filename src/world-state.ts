@@ -949,55 +949,59 @@ export function commitWorldState(
   const npcEntryChoice = readChoice(allRecords, "npc_entry_exit");
   const lifecycle = readChoice(allRecords, "thread_lifecycle");
 
-  const allowStateUpdate = !jevUsed
-    ? Boolean(directorPatch || validateThreadLabel(threadLabel))
+  const sceneTrackingExplicitlyNo = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === false);
+  const sceneTrackingExplicitlyYes = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === true);
+
+  const allowJevStateMutations = !jevUsed
+    ? false
     : sceneChanged
-      ? sceneChanged.value === true && !sceneChanged.usedFallback
-      : Boolean(
-        tensionScore !== null ||
-        relationshipScore !== null ||
-        clockChoice ||
-        npcEntryChoice ||
-        lifecycle ||
-        directorPatch,
-      );
+      ? sceneTrackingExplicitlyYes
+      : Boolean(tensionScore !== null || relationshipScore !== null || clockChoice || npcEntryChoice || lifecycle);
+
+  // Explicit structured patches from the Director apply unless Jev's
+  // scene_state_tracking confidently ruled out any scene change. Spatial
+  // patches always reconcile physical movements from the latest exchange.
+  const allowDirectorPatch = Boolean(directorPatch && !sceneTrackingExplicitlyNo);
+  const allowSpatialOnly = Boolean(directorPatch?.space && sceneTrackingExplicitlyNo);
 
   // When claim_extraction is enabled and confidently returns false ("purely
   // atmospheric, commits nothing"), withhold speculative concrete mutations.
   const allowConcreteClaims = claimExtracted !== false;
 
-  if (allowStateUpdate) {
-    if (directorPatch && allowConcreteClaims) {
-      if (directorPatch.location !== undefined) patch.location = directorPatch.location;
-      if (directorPatch.dangerDelta) patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
-      if (directorPatch.charactersAdd?.length) patch.charactersAdd = directorPatch.charactersAdd;
-      if (directorPatch.charactersRemove?.length) patch.charactersRemove = directorPatch.charactersRemove;
-      if (directorPatch.hookAdd) patch.hook = { label: directorPatch.hookAdd, stale: false };
-      if (directorPatch.hookResolve) patch.hookResolve = directorPatch.hookResolve;
-      if (directorPatch.pressureAdd) patch.pressure = { label: directorPatch.pressureAdd, status: "active" };
-      if (directorPatch.pressureResolve) patch.pressure = { label: directorPatch.pressureResolve, status: "resolved" };
-      if (directorPatch.clockAdvanceMinutes) patch.clockAdvanceMinutes = directorPatch.clockAdvanceMinutes;
-      if (directorPatch.relationshipDelta) {
-        patch.relationship = {
-          character: directorPatch.relationshipDelta.character,
-          stance: directorPatch.relationshipDelta.delta,
-        };
-      }
-      if (directorPatch.space) {
-        patch.spatialPatch = directorPatch.space;
-      }
+  if (allowDirectorPatch && directorPatch && allowConcreteClaims) {
+    if (directorPatch.location !== undefined) patch.location = directorPatch.location;
+    if (directorPatch.dangerDelta) patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
+    if (directorPatch.charactersAdd?.length) patch.charactersAdd = directorPatch.charactersAdd;
+    if (directorPatch.charactersRemove?.length) patch.charactersRemove = directorPatch.charactersRemove;
+    if (directorPatch.hookAdd) patch.hook = { label: directorPatch.hookAdd, stale: false };
+    if (directorPatch.hookResolve) patch.hookResolve = directorPatch.hookResolve;
+    if (directorPatch.pressureAdd) patch.pressure = { label: directorPatch.pressureAdd, status: "active" };
+    if (directorPatch.pressureResolve) patch.pressure = { label: directorPatch.pressureResolve, status: "resolved" };
+    if (directorPatch.clockAdvanceMinutes) patch.clockAdvanceMinutes = directorPatch.clockAdvanceMinutes;
+    if (directorPatch.relationshipDelta) {
+      patch.relationship = {
+        character: directorPatch.relationshipDelta.character,
+        stance: directorPatch.relationshipDelta.delta,
+      };
     }
+    if (directorPatch.space) {
+      patch.spatialPatch = directorPatch.space;
+    }
+  } else if (allowSpatialOnly && directorPatch?.space && allowConcreteClaims) {
+    patch.spatialPatch = directorPatch.space;
+  }
 
+  if (allowJevStateMutations || allowDirectorPatch) {
     // Apply tension as a true additive delta (Jev 0..4 score centered at 2, or Director delta).
-    if (tensionScore !== null) {
+    if (allowJevStateMutations && tensionScore !== null) {
       const delta = Math.round(tensionScore - 2);
       if (delta !== 0) patch.tension = clampLevel(state.tension + delta, state.tension);
-    } else if (directorPatch?.tensionDelta) {
+    } else if (allowDirectorPatch && directorPatch?.tensionDelta) {
       patch.tension = clampLevel(state.tension + directorPatch.tensionDelta, state.tension);
     }
 
     // Apply Jev relationship delta to a named NPC when known (Director patch or active character).
-    if (relationshipScore !== null && !patch.relationship) {
+    if (allowJevStateMutations && relationshipScore !== null && !patch.relationship) {
       const delta = Math.round(relationshipScore - 2);
       if (delta !== 0) {
         const target = cleanLabel(extras.activeCharacterName) || "scene";
@@ -1006,22 +1010,25 @@ export function commitWorldState(
     }
 
     // Apply pre-Director `time_clock` when Director did not specify an exact minute advance.
-    if (clockChoice && !patch.clockAdvanceMinutes) {
+    if (allowJevStateMutations && clockChoice && !patch.clockAdvanceMinutes) {
       const minutes = CLOCK_MINUTES[clockChoice] ?? 0;
       if (minutes > 0) patch.clockAdvanceMinutes = minutes;
     }
 
     // Apply pre-Director `npc_entry_exit` hook only if concrete claims are permitted and no hook was already set.
-    if (allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
+    if (allowJevStateMutations && allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
       patch.hook = { label: "A new character has entered the scene", stale: false };
     }
+  }
 
-    const label = validateThreadLabel(threadLabel);
-    if (label && allowConcreteClaims) {
-      const status = lifecycle ? THREAD_STATUS[lifecycle] : (!jevUsed ? "open" : undefined);
-      if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
-        patch.thread = { label, status };
-      }
+  const label = validateThreadLabel(threadLabel);
+  if (label && allowConcreteClaims && !sceneTrackingExplicitlyNo) {
+    // When `thread_lifecycle` is enabled and answered, follow its exact status;
+    // otherwise (including default Jev Core where `thread_lifecycle` is off),
+    // treat a valid Director `thread_label` as an open thread.
+    const status = lifecycle ? THREAD_STATUS[lifecycle] : (allowJevStateMutations || allowDirectorPatch || !jevUsed ? "open" : undefined);
+    if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
+      patch.thread = { label, status };
     }
   }
 
