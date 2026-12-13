@@ -965,7 +965,8 @@ function buildControllerMessages(settings, snapshot, context) {
     "Current-scene authority: Only marked chat history establishes what has happened, where the scene is, and who is present. Character, persona, and World Info context are background reference, not a record of current events. Derived scene state is advisory and must yield to the chat if stale. The latest completed player chat action already happened exactly as written: preserve its actor, target, objects, and outcome. Start after that action; never rewind it, redirect it to another target, or give its objects to another character without a new on-scene event. If other context conflicts with chat, follow the chat."
   ];
   if (includeStatePatchSchema) {
-    systemParts.push('Optional scene-state ledger update: when returning JSON, you may also include an optional "state_patch" object with only the fields that genuinely changed this turn: {"location":"optional place","danger_delta":-1|0|1,"tension_delta":-2..2,"characters_add":["NPC"],"characters_remove":["NPC"],"hook_add":"optional short open hook","hook_resolve":"optional resolved hook","pressure_add":"optional offscreen pressure","pressure_resolve":"optional resolved pressure","relationship_delta":{"character":"NPC","delta":-2..2},"clock_advance_minutes":0}. Omit unchanged fields or omit state_patch entirely if nothing persisted changed.');
+    const locationCue = context.worldLocationMissing ? ' Current Scene State has no location set yet \u2014 populate "location" in state_patch with the current setting established in chat history.' : "";
+    systemParts.push(`Optional scene-state ledger update: when returning JSON, you may also include an optional "state_patch" object with any fields that changed or are not yet recorded in Scene State: {"location":"current place or new location","danger_delta":-1|0|1,"tension_delta":-2..2,"characters_add":["NPC"],"characters_remove":["NPC"],"hook_add":"optional short open hook","hook_resolve":"optional resolved hook","pressure_add":"optional offscreen pressure","pressure_resolve":"optional resolved pressure","relationship_delta":{"character":"NPC","delta":-2..2},"clock_advance_minutes":0}. Always include "location" if no location is recorded yet or when the scene moves to a new place; omit other unchanged fields.${locationCue}`);
   }
   if (includeSpatialSchema) {
     systemParts.push(`Optional physical-space reconciliation: when returning JSON, you may also include a top-level "spatial_patch" object (or "state_patch.space") reconciling any room layout, character positions, postures, facing/proximity, or held items established in the latest assistant reply and latest player action (including ${identity.userName}): {"layout_notes":"room geometry/exits/barriers","zones_add":["desk","doorway"],"zones_replace":["optional new room zones when moving rooms"],"actors_upsert":[{"name":"Character","zone":"desk","posture":"sitting on edge","orientation":"facing ${identity.userName} across room","holding":"lantern"}],"actors_remove":["Departed NPC"],"objects_upsert":[{"name":"brass lantern","zone":"desk","state":"lit"}],"objects_remove":["removed prop"]}. Only include fields that changed or were newly established; never teleport a character who did not move. Make sure every JSON brace and bracket is closed.`);
@@ -1393,10 +1394,12 @@ function parseControllerStatePatch(raw) {
   const candidate = root.state_patch ?? root.statePatch;
   const obj = candidate && typeof candidate === "object" && !Array.isArray(candidate) ? candidate : {};
   const patch = {};
+  const rawSpace = obj.space ?? obj.spatial_patch ?? obj.spatialPatch ?? root.spatial_patch ?? root.spatialPatch ?? root.space;
+  const rawSpaceObj = rawSpace && typeof rawSpace === "object" && !Array.isArray(rawSpace) ? rawSpace : null;
   if (obj.location === null) {
     patch.location = null;
   } else {
-    const location = cleanShortPatchText(obj.location, 140);
+    const location = cleanShortPatchText(obj.location ?? obj.place ?? obj.setting ?? rawSpaceObj?.location ?? root.location, 140);
     if (location)
       patch.location = location;
   }
@@ -4380,7 +4383,8 @@ async function prepareController(settings, messages, context, chatId, userId, ge
     rejectedSwipe,
     regenFeedback,
     worldStateEnabled: settings.worldStateEnabled,
-    spatialTrackingEnabled: settings.spatialTrackingEnabled
+    spatialTrackingEnabled: settings.spatialTrackingEnabled,
+    worldLocationMissing: settings.worldStateEnabled && !worldState.location
   });
   controllerMessages.splice(-1, 0, ...currentUserMessages);
   const latestPlayerAction = latestPlayerChatMessage(messages);
@@ -4455,7 +4459,8 @@ function applyContextFilter(base, settings, messages, context, generationType, d
     rejectedSwipe: base.rejectedSwipe,
     regenFeedback: base.regenFeedback,
     worldStateEnabled: settings.worldStateEnabled,
-    spatialTrackingEnabled: settings.spatialTrackingEnabled
+    spatialTrackingEnabled: settings.spatialTrackingEnabled,
+    worldLocationMissing: settings.worldStateEnabled && !base.worldState.location
   });
   controllerMessages.splice(-1, 0, ...base.currentUserMessages);
   return {

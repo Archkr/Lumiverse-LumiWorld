@@ -920,4 +920,33 @@ describe("v0.6 cache-friendly injection, structured state_patch, and chat notes"
     expect(recovered.directive).toBe("Make the lights flicker.");
     expect(recovered.statePatch?.space?.actorsUpsert?.[0]).toEqual({ name: "Ada", zone: "doorway" });
   });
+
+  test("prompts the Director to populate location when unset and accepts location fallbacks", () => {
+    const snapshot = { prompt: "Scene text", truncated: false, originalChars: 10, includedChars: 10, messageCount: 1 };
+    const msgsMissing = buildControllerMessages(
+      normalizeSettings({ worldStateEnabled: true }),
+      snapshot,
+      { generationType: "normal", chatId: "c1", connectionId: "conn-1", worldLocationMissing: true },
+    );
+    expect(String(msgsMissing[0]!.content)).toContain("no location set yet");
+
+    const msgsPresent = buildControllerMessages(
+      normalizeSettings({ worldStateEnabled: true }),
+      snapshot,
+      { generationType: "normal", chatId: "c1", connectionId: "conn-1", worldLocationMissing: false },
+    );
+    expect(String(msgsPresent[0]!.content)).not.toContain("no location set yet");
+
+    const fromSpatial = parseControllerStatePatch(JSON.stringify({
+      director_note: "Move fast.",
+      spatial_patch: { location: "Orsay City Plaza", actors_upsert: [{ name: "Steven", zone: "plaza center" }] },
+    }));
+    expect(fromSpatial?.location).toBe("Orsay City Plaza");
+
+    const fromRoot = parseControllerStatePatch(JSON.stringify({
+      director_note: "Move fast.",
+      location: "Harbor Steps",
+    }));
+    expect(fromRoot?.location).toBe("Harbor Steps");
+  });
 });

@@ -960,6 +960,7 @@ async function prepareController(
     regenFeedback,
     worldStateEnabled: settings.worldStateEnabled,
     spatialTrackingEnabled: settings.spatialTrackingEnabled,
+    worldLocationMissing: settings.worldStateEnabled && !worldState.location,
   });
   controllerMessages.splice(-1, 0, ...currentUserMessages);
   const latestPlayerAction = latestPlayerChatMessage(messages as LlmMessageLike[]);
@@ -1056,6 +1057,7 @@ function applyContextFilter(
     regenFeedback: base.regenFeedback,
     worldStateEnabled: settings.worldStateEnabled,
     spatialTrackingEnabled: settings.spatialTrackingEnabled,
+    worldLocationMissing: settings.worldStateEnabled && !base.worldState.location,
   });
   controllerMessages.splice(-1, 0, ...base.currentUserMessages);
   return {
