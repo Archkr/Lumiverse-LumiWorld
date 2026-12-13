@@ -214,6 +214,9 @@ var DEFAULT_SETTINGS = {
   showLivePhasePill: true,
   worldStateEnabled: true,
   injectWorldStateToDirector: true,
+  spatialTrackingEnabled: true,
+  injectSpatialInDirectorBlock: true,
+  backgroundSpatialSync: false,
   jev: { ...DEFAULT_JEV_SETTINGS }
 };
 function asRecord(value) {
@@ -553,6 +556,9 @@ function normalizeSettings(value) {
     showLivePhasePill: typeof obj.showLivePhasePill === "boolean" ? obj.showLivePhasePill : DEFAULT_SETTINGS.showLivePhasePill,
     worldStateEnabled,
     injectWorldStateToDirector: typeof obj.injectWorldStateToDirector === "boolean" ? obj.injectWorldStateToDirector : DEFAULT_SETTINGS.injectWorldStateToDirector,
+    spatialTrackingEnabled: typeof obj.spatialTrackingEnabled === "boolean" ? obj.spatialTrackingEnabled : DEFAULT_SETTINGS.spatialTrackingEnabled,
+    injectSpatialInDirectorBlock: typeof obj.injectSpatialInDirectorBlock === "boolean" ? obj.injectSpatialInDirectorBlock : DEFAULT_SETTINGS.injectSpatialInDirectorBlock,
+    backgroundSpatialSync: typeof obj.backgroundSpatialSync === "boolean" ? obj.backgroundSpatialSync : DEFAULT_SETTINGS.backgroundSpatialSync,
     jev
   };
 }
@@ -942,6 +948,7 @@ function buildControllerMessages(settings, snapshot, context) {
   const chatNotes = resolveIdentityMacros(context.chatNotes ?? "", identity).trim();
   const oneShotNote = resolveIdentityMacros(context.oneShotNote ?? "", identity).trim();
   const includeStatePatchSchema = context.worldStateEnabled ?? settings.worldStateEnabled;
+  const includeSpatialSchema = includeStatePatchSchema && (context.spatialTrackingEnabled ?? settings.spatialTrackingEnabled);
   const vars = {
     prompt: snapshot.prompt,
     generationType: context.generationType,
@@ -958,7 +965,11 @@ function buildControllerMessages(settings, snapshot, context) {
     "Current-scene authority: Only marked chat history establishes what has happened, where the scene is, and who is present. Character, persona, and World Info context are background reference, not a record of current events. Derived scene state is advisory and must yield to the chat if stale. The latest completed player chat action already happened exactly as written: preserve its actor, target, objects, and outcome. Start after that action; never rewind it, redirect it to another target, or give its objects to another character without a new on-scene event. If other context conflicts with chat, follow the chat."
   ];
   if (includeStatePatchSchema) {
-    systemParts.push('Optional scene-state ledger update: when returning JSON, you may also include an optional "state_patch" object with only the fields that genuinely changed this turn: {"location":"optional place","danger_delta":-1|0|1,"tension_delta":-2..2,"characters_add":["NPC"],"characters_remove":["NPC"],"hook_add":"optional short open hook","hook_resolve":"optional resolved hook","pressure_add":"optional offscreen pressure","pressure_resolve":"optional resolved pressure","relationship_delta":{"character":"NPC","delta":-2..2},"clock_advance_minutes":0}. Omit unchanged fields or omit state_patch entirely if nothing persisted changed.');
+    const locationCue = context.worldLocationMissing ? ' Current Scene State has no location set yet \u2014 populate "location" in state_patch with the current setting established in chat history.' : "";
+    systemParts.push(`Optional scene-state ledger update: when returning JSON, you may also include an optional "state_patch" object with any fields that changed or are not yet recorded in Scene State: {"location":"current place or new location","danger_delta":-1|0|1,"tension_delta":-2..2,"characters_add":["NPC"],"characters_remove":["NPC"],"hook_add":"optional short open hook","hook_resolve":"optional resolved hook","pressure_add":"optional offscreen pressure","pressure_resolve":"optional resolved pressure","relationship_delta":{"character":"NPC","delta":-2..2},"clock_advance_minutes":0}. Always include "location" if no location is recorded yet or when the scene moves to a new place; omit other unchanged fields.${locationCue}`);
+  }
+  if (includeSpatialSchema) {
+    systemParts.push(`Optional physical-space reconciliation: when returning JSON, you may also include a top-level "spatial_patch" object (or "state_patch.space") reconciling any room layout, character positions, postures, facing/proximity, or held items established in the latest assistant reply and latest player action (including ${identity.userName}): {"layout_notes":"room geometry/exits/barriers","zones_add":["desk","doorway"],"zones_replace":["optional new room zones when moving rooms"],"actors_upsert":[{"name":"Character","zone":"desk","posture":"sitting on edge","orientation":"facing ${identity.userName} across room","holding":"lantern"}],"actors_remove":["Departed NPC"],"objects_upsert":[{"name":"brass lantern","zone":"desk","state":"lit"}],"objects_remove":["removed prop"]}. Only include fields that changed or were newly established; never teleport a character who did not move. Make sure every JSON brace and bracket is closed.`);
   }
   const renderedSystem = systemParts.join(`
 
@@ -1007,7 +1018,66 @@ ${rejectedSwipe.slice(0, 2000)}`);
 function stripCodeFence(value) {
   const trimmed = value.trim();
   const match = trimmed.match(/^```(?:json|text)?\s*([\s\S]*?)\s*```$/i);
-  return (match ? match[1] : trimmed).trim();
+  if (match)
+    return match[1].trim();
+  const openOnly = trimmed.match(/^```(?:json|text)?\s*([\s\S]*)$/i);
+  return (openOnly ? openOnly[1] : trimmed).trim();
+}
+function tryRepairJsonObject(text) {
+  const start = text.indexOf("{");
+  if (start === -1)
+    return null;
+  const slice = text.slice(start).trim();
+  if (!slice.startsWith("{"))
+    return null;
+  const stack = [];
+  let inString = false;
+  let escaped = false;
+  let lastBalancedEnd = -1;
+  for (let i = 0;i < slice.length; i += 1) {
+    const ch = slice[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      stack.push("}");
+    } else if (ch === "[") {
+      stack.push("]");
+    } else if (ch === "}" || ch === "]") {
+      if (stack.length && stack[stack.length - 1] === ch) {
+        stack.pop();
+        if (stack.length === 0) {
+          lastBalancedEnd = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  const candidate = lastBalancedEnd > 0 ? slice.slice(0, lastBalancedEnd) : (() => {
+    let repaired = slice;
+    if (inString)
+      repaired += '"';
+    repaired = repaired.replace(/,\s*$/, "");
+    while (stack.length)
+      repaired += stack.pop();
+    return repaired;
+  })();
+  const cleaned = candidate.replace(/,\s*([}\]])/g, "$1");
+  try {
+    const parsed = JSON.parse(cleaned);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 function findJsonObject(value) {
   const stripped = stripCodeFence(value);
@@ -1015,13 +1085,12 @@ function findJsonObject(value) {
     return JSON.parse(stripped);
   } catch {
     const match = stripped.match(/\{[\s\S]*\}/);
-    if (!match)
-      return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch {
-      return null;
+    if (match) {
+      try {
+        return JSON.parse(match[0]);
+      } catch {}
     }
+    return tryRepairJsonObject(stripped);
   }
 }
 function normalizeDirectiveText(value) {
@@ -1219,6 +1288,102 @@ function cleanPatchInt(value, min, max) {
   const rounded = Math.round(n);
   return Math.min(max, Math.max(min, rounded));
 }
+function parseSpatialPatchObject(candidate) {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate))
+    return null;
+  const obj = candidate;
+  const patch = {};
+  if (obj.layout_notes === null || obj.layoutNotes === null) {
+    patch.layoutNotes = null;
+  } else {
+    const notes = cleanShortPatchText(obj.layout_notes ?? obj.layoutNotes, 280);
+    if (notes)
+      patch.layoutNotes = notes;
+  }
+  const zonesAdd = cleanPatchStringList(obj.zones_add ?? obj.zonesAdd, 10);
+  if (zonesAdd)
+    patch.zonesAdd = zonesAdd;
+  const zonesRemove = cleanPatchStringList(obj.zones_remove ?? obj.zonesRemove, 10);
+  if (zonesRemove)
+    patch.zonesRemove = zonesRemove;
+  const zonesReplace = cleanPatchStringList(obj.zones_replace ?? obj.zonesReplace, 10);
+  if (zonesReplace)
+    patch.zonesReplace = zonesReplace;
+  const rawActors = obj.actors_upsert ?? obj.actorsUpsert ?? obj.actors;
+  if (Array.isArray(rawActors)) {
+    const actors = [];
+    for (const item of rawActors) {
+      if (!item || typeof item !== "object" || Array.isArray(item))
+        continue;
+      const rec = item;
+      const name = cleanShortPatchText(rec.name, 80);
+      if (!name)
+        continue;
+      const entry = { name };
+      const zone = cleanShortPatchText(rec.zone ?? rec.position ?? rec.location, 80);
+      if (zone !== undefined)
+        entry.zone = zone;
+      const posture = cleanShortPatchText(rec.posture ?? rec.stance, 140);
+      if (posture !== undefined)
+        entry.posture = posture;
+      const orientation = cleanShortPatchText(rec.orientation ?? rec.facing ?? rec.proximity, 140);
+      if (orientation !== undefined)
+        entry.orientation = orientation;
+      const rawHolding = rec.holding ?? rec.contact ?? rec.carrying;
+      if (typeof rawHolding === "string") {
+        const cleanedHolding = rawHolding.replace(/\s+/g, " ").trim().slice(0, 120);
+        entry.holding = /^none$/i.test(cleanedHolding) ? "" : cleanedHolding;
+      }
+      actors.push(entry);
+      if (actors.length >= 16)
+        break;
+    }
+    if (actors.length)
+      patch.actorsUpsert = actors;
+  }
+  const actorsRemove = cleanPatchStringList(obj.actors_remove ?? obj.actorsRemove, 10);
+  if (actorsRemove)
+    patch.actorsRemove = actorsRemove;
+  const rawObjects = obj.objects_upsert ?? obj.objectsUpsert ?? obj.objects;
+  if (Array.isArray(rawObjects)) {
+    const objects = [];
+    for (const item of rawObjects) {
+      if (!item || typeof item !== "object" || Array.isArray(item))
+        continue;
+      const rec = item;
+      const name = cleanShortPatchText(rec.name, 80);
+      if (!name)
+        continue;
+      const entry = { name };
+      const zone = cleanShortPatchText(rec.zone ?? rec.location, 80);
+      if (zone !== undefined)
+        entry.zone = zone;
+      const state = cleanShortPatchText(rec.state ?? rec.status, 120);
+      if (state !== undefined)
+        entry.state = state;
+      objects.push(entry);
+      if (objects.length >= 12)
+        break;
+    }
+    if (objects.length)
+      patch.objectsUpsert = objects;
+  }
+  const objectsRemove = cleanPatchStringList(obj.objects_remove ?? obj.objectsRemove, 10);
+  if (objectsRemove)
+    patch.objectsRemove = objectsRemove;
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+function parseSpatialPatch(raw) {
+  if (typeof raw !== "string")
+    return null;
+  const parsed = findJsonObject(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return null;
+  const root = parsed;
+  const statePatch = root.state_patch ?? root.statePatch;
+  const nested = statePatch && typeof statePatch === "object" && !Array.isArray(statePatch) ? statePatch.space ?? statePatch.spatial_patch ?? statePatch.spatialPatch : undefined;
+  return parseSpatialPatchObject(nested ?? root.spatial_patch ?? root.spatialPatch ?? root.space);
+}
 function parseControllerStatePatch(raw) {
   if (typeof raw !== "string")
     return null;
@@ -1227,14 +1392,14 @@ function parseControllerStatePatch(raw) {
     return null;
   const root = parsed;
   const candidate = root.state_patch ?? root.statePatch;
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate))
-    return null;
-  const obj = candidate;
+  const obj = candidate && typeof candidate === "object" && !Array.isArray(candidate) ? candidate : {};
   const patch = {};
+  const rawSpace = obj.space ?? obj.spatial_patch ?? obj.spatialPatch ?? root.spatial_patch ?? root.spatialPatch ?? root.space;
+  const rawSpaceObj = rawSpace && typeof rawSpace === "object" && !Array.isArray(rawSpace) ? rawSpace : null;
   if (obj.location === null) {
     patch.location = null;
   } else {
-    const location = cleanShortPatchText(obj.location, 140);
+    const location = cleanShortPatchText(obj.location ?? obj.place ?? obj.setting ?? rawSpaceObj?.location ?? root.location, 140);
     if (location)
       patch.location = location;
   }
@@ -1275,7 +1440,39 @@ function parseControllerStatePatch(raw) {
   if (clockAdvanceMinutes !== undefined && clockAdvanceMinutes > 0) {
     patch.clockAdvanceMinutes = clockAdvanceMinutes;
   }
+  const space = parseSpatialPatchObject(obj.space ?? obj.spatial_patch ?? obj.spatialPatch ?? root.spatial_patch ?? root.spatialPatch);
+  if (space)
+    patch.space = space;
   return Object.keys(patch).length > 0 ? patch : null;
+}
+function parseSpatialPatchFromResponse(response) {
+  return parseSpatialPatch(extractControllerResponseText(response));
+}
+function buildBackgroundSpatialSyncMessages(options) {
+  const system = [
+    "You are LumiWorld's physical-space continuity tracker.",
+    "Update only what physically changed in the latest assistant reply (room layout/zones, character positions, postures, orientation/proximity, held items, and key prop locations).",
+    "Do not invent movements that did not happen. Preserve unmentioned characters and items by omitting them.",
+    'Return ONLY valid JSON: {"spatial_patch":{"layout_notes":"optional","zones_add":["..."],"zones_replace":["optional if moved to a new room"],"actors_upsert":[{"name":"...","zone":"...","posture":"...","orientation":"...","holding":"..."}],"actors_remove":["..."],"objects_upsert":[{"name":"...","zone":"...","state":"..."}],"objects_remove":["..."]}} or {"spatial_patch":null} if nothing physically changed.'
+  ].join(`
+`);
+  const parts = [
+    `Player character: ${options.userName} | Active character: ${options.characterName}`,
+    options.location ? `Current setting: ${options.location}` : "",
+    options.previousSpatialSummary ? `Previous physical space:
+${options.previousSpatialSummary}` : "Previous physical space: (none tracked yet)",
+    options.latestPlayerAction ? `Triggering player message:
+${options.latestPlayerAction.slice(0, 2000)}` : "",
+    `Latest assistant reply:
+${options.assistantReply.slice(0, 3500)}`,
+    "Extract only factual physical-space changes from the latest exchange as JSON."
+  ].filter(Boolean);
+  return [
+    { role: "system", content: system },
+    { role: "user", content: parts.join(`
+
+`) }
+  ];
 }
 function parseControllerOutputFromResponse(response) {
   const raw = extractControllerResponseText(response);
@@ -1338,14 +1535,19 @@ function insertInjectedDirective(messages, injected, options) {
   next.splice(insertAt, 0, injected);
   return { messages: next, insertedIndex: insertAt };
 }
-function buildInjectedDirective(directive) {
-  return [
+function buildInjectedDirective(directive, spatialBlock) {
+  const parts = [
     "[LumiWorld Director]",
     "Use this private world-state directive to guide the next visible reply. Do not mention LumiWorld, the controller, or this note.",
     "The saved chat history is authoritative for the current scene and completed player actions. Treat this note as a suggestion only where it agrees with that history. Do not change the player's actor, target, objects, or completed outcome, and do not import a different scene from character background or an opening message.",
     "",
     directive.trim()
-  ].join(`
+  ];
+  const spatial = typeof spatialBlock === "string" ? spatialBlock.trim() : "";
+  if (spatial) {
+    parts.push("", "[Physical Space & Blocking]", "Treat these tracked physical positions, postures, orientations, and prop locations as current spatial truth unless a character explicitly moves or acts to change them:", spatial);
+  }
+  return parts.join(`
 `);
 }
 function makeDirectivePreview(directive, maxChars = 360) {
@@ -1577,7 +1779,7 @@ var GATE_CATALOG = withCore([
     soften: "Keep the directive but reduce its force",
     drop_claim: "Drop the offending claim and keep the rest"
   }, "accept", "accept", "soften"),
-  noul("scene_state_tracking", "Scene state tracking", "state_accuracy", "verify", "Does the draft directive change the scene's location, danger level, tension, active characters, or unresolved hooks in a way worth persisting for the next turn?", "Decides whether the derived scene state needs updating, so later turns inherit an accurate world model.", {
+  noul("scene_state_tracking", "Scene state tracking", "state_accuracy", "verify", "Does the draft directive change the scene's location, physical positions or postures, danger level, tension, active characters, or unresolved hooks in a way worth persisting for the next turn?", "Decides whether the derived scene state needs updating, so later turns inherit an accurate world model.", {
     true: "The directive changes at least one tracked scene state field",
     false: "The scene state is unchanged by this directive"
   }, "none"),
@@ -2405,9 +2607,20 @@ var MAX_THREADS = 12;
 var MAX_PRESSURES = 8;
 var MAX_CHARACTERS = 16;
 var MAX_RELATIONSHIPS = 16;
+var MAX_ZONES = 10;
+var MAX_SPATIAL_ACTORS = 16;
+var MAX_SPATIAL_OBJECTS = 12;
 var MAX_CHECKPOINTS = 40;
 var MAX_LABEL_CHARS = 160;
-var LOCK_KEYS = ["location", "danger", "tension", "characters", "clockMinutes"];
+var LOCK_KEYS = ["location", "danger", "tension", "characters", "clockMinutes", "space"];
+function defaultPhysicalSpace() {
+  return {
+    layoutNotes: "",
+    zones: [],
+    actors: [],
+    objects: []
+  };
+}
 function defaultWorldState() {
   return {
     version: WORLD_STATE_VERSION,
@@ -2420,6 +2633,7 @@ function defaultWorldState() {
     threads: [],
     offscreenPressures: [],
     relationships: [],
+    space: defaultPhysicalSpace(),
     clockMinutes: 0,
     lockedFields: {},
     updatedAt: 0
@@ -2570,6 +2784,66 @@ function normalizeLocks(value) {
   }
   return locks;
 }
+function normalizeSpatialActors(value) {
+  if (!Array.isArray(value))
+    return [];
+  const seen = new Set;
+  const out = [];
+  for (const item of value) {
+    const obj = asRecord2(item);
+    const name = cleanLabel(obj.name).slice(0, 80);
+    if (!name || seen.has(name.toLowerCase()))
+      continue;
+    seen.add(name.toLowerCase());
+    out.push({
+      id: cleanLabel(obj.id) || slugId("actor", name),
+      name,
+      zone: cleanLabel(obj.zone).slice(0, 80),
+      posture: cleanLabel(obj.posture).slice(0, 140),
+      orientation: cleanLabel(obj.orientation).slice(0, 140),
+      holding: cleanLabel(obj.holding).slice(0, 120),
+      ...obj.locked === true ? { locked: true } : {},
+      updatedTurn: Number.isFinite(Number(obj.updatedTurn)) ? Number(obj.updatedTurn) : 0
+    });
+    if (out.length >= MAX_SPATIAL_ACTORS)
+      break;
+  }
+  return out;
+}
+function normalizeSpatialObjects(value) {
+  if (!Array.isArray(value))
+    return [];
+  const seen = new Set;
+  const out = [];
+  for (const item of value) {
+    const obj = asRecord2(item);
+    const name = cleanLabel(obj.name).slice(0, 80);
+    if (!name || seen.has(name.toLowerCase()))
+      continue;
+    seen.add(name.toLowerCase());
+    out.push({
+      id: cleanLabel(obj.id) || slugId("obj", name),
+      name,
+      zone: cleanLabel(obj.zone).slice(0, 80),
+      state: cleanLabel(obj.state).slice(0, 120)
+    });
+    if (out.length >= MAX_SPATIAL_OBJECTS)
+      break;
+  }
+  return out;
+}
+function normalizePhysicalSpace(value) {
+  const obj = asRecord2(value);
+  if (Object.keys(obj).length === 0)
+    return defaultPhysicalSpace();
+  const layoutNotes = typeof obj.layoutNotes === "string" ? obj.layoutNotes.replace(/\s+/g, " ").trim().slice(0, 280) : "";
+  return {
+    layoutNotes,
+    zones: normalizeStringList(obj.zones, MAX_ZONES).map((z) => z.slice(0, 80)),
+    actors: normalizeSpatialActors(obj.actors),
+    objects: normalizeSpatialObjects(obj.objects)
+  };
+}
 function normalizeWorldState(value) {
   const obj = asRecord2(value);
   if (Object.keys(obj).length === 0)
@@ -2589,6 +2863,7 @@ function normalizeWorldState(value) {
     threads: normalizeThreads(obj.threads),
     offscreenPressures: normalizePressures(obj.offscreenPressures),
     relationships: normalizeRelationships(obj.relationships),
+    space: normalizePhysicalSpace(obj.space),
     clockMinutes: Number.isFinite(Number(obj.clockMinutes)) ? Math.max(0, Math.floor(Number(obj.clockMinutes))) : 0,
     lockedFields: normalizeLocks(obj.lockedFields),
     updatedAt: Number.isFinite(Number(obj.updatedAt)) ? Number(obj.updatedAt) : 0
@@ -2640,8 +2915,117 @@ function upsertByLabel(list, entry, limit) {
   next[index] = entry;
   return next;
 }
+function ensureZone(zones, zone) {
+  const cleaned = cleanLabel(zone).slice(0, 80);
+  if (!cleaned)
+    return zones;
+  if (zones.some((existing) => existing.toLowerCase() === cleaned.toLowerCase()))
+    return zones;
+  return [...zones, cleaned].slice(0, MAX_ZONES);
+}
+function applySpatialPatch(space, patch, turn, spaceLocked = false) {
+  let layoutNotes = space.layoutNotes;
+  let zones = [...space.zones];
+  let actors = space.actors.map((actor) => ({ ...actor }));
+  let objects = space.objects.map((object) => ({ ...object }));
+  if (!spaceLocked) {
+    if (patch.layoutNotes === null)
+      layoutNotes = "";
+    else if (typeof patch.layoutNotes === "string" && patch.layoutNotes.trim()) {
+      layoutNotes = patch.layoutNotes.replace(/\s+/g, " ").trim().slice(0, 280);
+    }
+    if (patch.zonesReplace?.length) {
+      zones = normalizeStringList(patch.zonesReplace, MAX_ZONES).map((z) => z.slice(0, 80));
+    }
+    if (patch.zonesAdd?.length) {
+      zones = normalizeStringList([...zones, ...patch.zonesAdd], MAX_ZONES).map((z) => z.slice(0, 80));
+    }
+    if (patch.zonesRemove?.length) {
+      const removed = new Set(patch.zonesRemove.map((z) => cleanLabel(z).toLowerCase()).filter(Boolean));
+      zones = zones.filter((z) => !removed.has(z.toLowerCase()));
+    }
+  }
+  if (patch.actorsRemove?.length) {
+    const removed = new Set(patch.actorsRemove.map((name) => cleanLabel(name).toLowerCase()).filter(Boolean));
+    actors = actors.filter((actor) => actor.locked === true || !removed.has(actor.name.toLowerCase()));
+  }
+  if (patch.actorsUpsert?.length) {
+    for (const incoming of patch.actorsUpsert) {
+      const name = cleanLabel(incoming.name).slice(0, 80);
+      if (!name)
+        continue;
+      const idx = actors.findIndex((actor) => actor.name.toLowerCase() === name.toLowerCase());
+      if (idx !== -1) {
+        const existing = actors[idx];
+        if (existing.locked === true)
+          continue;
+        const nextZone = incoming.zone !== undefined ? cleanLabel(incoming.zone).slice(0, 80) : existing.zone;
+        actors[idx] = {
+          ...existing,
+          zone: nextZone,
+          posture: incoming.posture !== undefined ? cleanLabel(incoming.posture).slice(0, 140) : existing.posture,
+          orientation: incoming.orientation !== undefined ? cleanLabel(incoming.orientation).slice(0, 140) : existing.orientation,
+          holding: incoming.holding !== undefined ? cleanLabel(incoming.holding).slice(0, 120) : existing.holding,
+          updatedTurn: turn
+        };
+        if (!spaceLocked && nextZone)
+          zones = ensureZone(zones, nextZone);
+      } else {
+        const nextZone = cleanLabel(incoming.zone).slice(0, 80);
+        actors.push({
+          id: slugId("actor", name),
+          name,
+          zone: nextZone,
+          posture: cleanLabel(incoming.posture).slice(0, 140),
+          orientation: cleanLabel(incoming.orientation).slice(0, 140),
+          holding: cleanLabel(incoming.holding).slice(0, 120),
+          updatedTurn: turn
+        });
+        if (!spaceLocked && nextZone)
+          zones = ensureZone(zones, nextZone);
+      }
+    }
+    actors = actors.slice(-MAX_SPATIAL_ACTORS);
+  }
+  if (patch.objectsRemove?.length) {
+    const removed = new Set(patch.objectsRemove.map((name) => cleanLabel(name).toLowerCase()).filter(Boolean));
+    objects = objects.filter((object) => !removed.has(object.name.toLowerCase()));
+  }
+  if (patch.objectsUpsert?.length) {
+    for (const incoming of patch.objectsUpsert) {
+      const name = cleanLabel(incoming.name).slice(0, 80);
+      if (!name)
+        continue;
+      const idx = objects.findIndex((object) => object.name.toLowerCase() === name.toLowerCase());
+      if (idx !== -1) {
+        const existing = objects[idx];
+        const nextZone = incoming.zone !== undefined ? cleanLabel(incoming.zone).slice(0, 80) : existing.zone;
+        objects[idx] = {
+          ...existing,
+          zone: nextZone,
+          state: incoming.state !== undefined ? cleanLabel(incoming.state).slice(0, 120) : existing.state
+        };
+        if (!spaceLocked && nextZone)
+          zones = ensureZone(zones, nextZone);
+      } else {
+        const nextZone = cleanLabel(incoming.zone).slice(0, 80);
+        objects.push({
+          id: slugId("obj", name),
+          name,
+          zone: nextZone,
+          state: cleanLabel(incoming.state).slice(0, 120)
+        });
+        if (!spaceLocked && nextZone)
+          zones = ensureZone(zones, nextZone);
+      }
+    }
+    objects = objects.slice(-MAX_SPATIAL_OBJECTS);
+  }
+  return { layoutNotes, zones, actors, objects };
+}
 function applyWorldStatePatch(state, patch, turn) {
   const locks = state.lockedFields ?? {};
+  const baseSpace = state.space ?? defaultPhysicalSpace();
   const next = {
     ...state,
     characters: [...state.characters],
@@ -2649,6 +3033,12 @@ function applyWorldStatePatch(state, patch, turn) {
     threads: [...state.threads],
     offscreenPressures: [...state.offscreenPressures],
     relationships: [...state.relationships],
+    space: {
+      layoutNotes: baseSpace.layoutNotes,
+      zones: [...baseSpace.zones],
+      actors: baseSpace.actors.map((actor) => ({ ...actor })),
+      objects: baseSpace.objects.map((object) => ({ ...object }))
+    },
     lockedFields: { ...locks },
     turn,
     updatedAt: Date.now()
@@ -2731,9 +3121,13 @@ function applyWorldStatePatch(state, patch, turn) {
       next.relationships = list.slice(-MAX_RELATIONSHIPS);
     }
   }
+  if (patch.spatialPatch) {
+    next.space = applySpatialPatch(next.space, patch.spatialPatch, turn, Boolean(locks.space));
+  }
   return next;
 }
 function applyManualWorldStateEdit(state, edit) {
+  const baseSpace = state.space ?? defaultPhysicalSpace();
   const next = {
     ...state,
     characters: [...state.characters],
@@ -2741,6 +3135,12 @@ function applyManualWorldStateEdit(state, edit) {
     threads: [...state.threads],
     offscreenPressures: [...state.offscreenPressures],
     relationships: [...state.relationships],
+    space: {
+      layoutNotes: baseSpace.layoutNotes,
+      zones: [...baseSpace.zones],
+      actors: baseSpace.actors.map((actor) => ({ ...actor })),
+      objects: baseSpace.objects.map((object) => ({ ...object }))
+    },
     lockedFields: { ...state.lockedFields },
     updatedAt: Date.now()
   };
@@ -2843,6 +3243,80 @@ function applyManualWorldStateEdit(state, edit) {
     const target = cleanLabel(edit.removeRelationship).toLowerCase();
     next.relationships = next.relationships.filter((item) => item.character.toLowerCase() !== target);
   }
+  if (edit.setLayoutNotes !== undefined) {
+    next.space.layoutNotes = typeof edit.setLayoutNotes === "string" ? edit.setLayoutNotes.replace(/\s+/g, " ").trim().slice(0, 280) : "";
+  }
+  if (edit.addZone) {
+    next.space.zones = ensureZone(next.space.zones, edit.addZone);
+  }
+  if (edit.removeZone) {
+    const target = cleanLabel(edit.removeZone).toLowerCase();
+    next.space.zones = next.space.zones.filter((zone) => zone.toLowerCase() !== target);
+    next.space.actors = next.space.actors.map((actor) => actor.zone.toLowerCase() === target ? { ...actor, zone: "" } : actor);
+    next.space.objects = next.space.objects.map((object) => object.zone.toLowerCase() === target ? { ...object, zone: "" } : object);
+  }
+  if (edit.upsertActor) {
+    const name = cleanLabel(edit.upsertActor.name).slice(0, 80);
+    if (name) {
+      const idx = next.space.actors.findIndex((actor) => edit.upsertActor.id && actor.id === edit.upsertActor.id || actor.name.toLowerCase() === name.toLowerCase());
+      const existing = idx === -1 ? null : next.space.actors[idx];
+      const zone = edit.upsertActor.zone !== undefined ? cleanLabel(edit.upsertActor.zone).slice(0, 80) : existing?.zone ?? "";
+      const updated = {
+        id: existing?.id ?? slugId("actor", name),
+        name,
+        zone,
+        posture: edit.upsertActor.posture !== undefined ? cleanLabel(edit.upsertActor.posture).slice(0, 140) : existing?.posture ?? "",
+        orientation: edit.upsertActor.orientation !== undefined ? cleanLabel(edit.upsertActor.orientation).slice(0, 140) : existing?.orientation ?? "",
+        holding: edit.upsertActor.holding !== undefined ? cleanLabel(edit.upsertActor.holding).slice(0, 120) : existing?.holding ?? "",
+        ...existing?.locked ? { locked: true } : {},
+        updatedTurn: next.turn
+      };
+      if (idx === -1)
+        next.space.actors = [...next.space.actors, updated].slice(-MAX_SPATIAL_ACTORS);
+      else
+        next.space.actors[idx] = updated;
+      if (zone)
+        next.space.zones = ensureZone(next.space.zones, zone);
+    }
+  }
+  if (edit.removeActor) {
+    const target = cleanLabel(edit.removeActor).toLowerCase();
+    next.space.actors = next.space.actors.filter((actor) => actor.id.toLowerCase() !== target && actor.name.toLowerCase() !== target);
+  }
+  if (edit.toggleActorLock) {
+    next.space.actors = next.space.actors.map((actor) => {
+      if (actor.id !== edit.toggleActorLock.id)
+        return actor;
+      if (edit.toggleActorLock.locked)
+        return { ...actor, locked: true };
+      const { locked: _removed, ...rest } = actor;
+      return rest;
+    });
+  }
+  if (edit.upsertObject) {
+    const name = cleanLabel(edit.upsertObject.name).slice(0, 80);
+    if (name) {
+      const idx = next.space.objects.findIndex((object) => edit.upsertObject.id && object.id === edit.upsertObject.id || object.name.toLowerCase() === name.toLowerCase());
+      const existing = idx === -1 ? null : next.space.objects[idx];
+      const zone = edit.upsertObject.zone !== undefined ? cleanLabel(edit.upsertObject.zone).slice(0, 80) : existing?.zone ?? "";
+      const updated = {
+        id: existing?.id ?? slugId("obj", name),
+        name,
+        zone,
+        state: edit.upsertObject.state !== undefined ? cleanLabel(edit.upsertObject.state).slice(0, 120) : existing?.state ?? ""
+      };
+      if (idx === -1)
+        next.space.objects = [...next.space.objects, updated].slice(-MAX_SPATIAL_OBJECTS);
+      else
+        next.space.objects[idx] = updated;
+      if (zone)
+        next.space.zones = ensureZone(next.space.zones, zone);
+    }
+  }
+  if (edit.removeObject) {
+    const target = cleanLabel(edit.removeObject).toLowerCase();
+    next.space.objects = next.space.objects.filter((object) => object.id.toLowerCase() !== target && object.name.toLowerCase() !== target);
+  }
   if (edit.toggleLock && LOCK_KEYS.includes(edit.toggleLock.field)) {
     if (edit.toggleLock.locked)
       next.lockedFields[edit.toggleLock.field] = true;
@@ -2889,63 +3363,72 @@ function commitWorldState(state, records, threadLabel, extras = {}) {
   const clockChoice = readChoice(allRecords, "time_clock");
   const npcEntryChoice = readChoice(allRecords, "npc_entry_exit");
   const lifecycle = readChoice(allRecords, "thread_lifecycle");
-  const allowStateUpdate = !jevUsed ? Boolean(directorPatch || validateThreadLabel(threadLabel)) : sceneChanged ? sceneChanged.value === true && !sceneChanged.usedFallback : Boolean(tensionScore !== null || relationshipScore !== null || clockChoice || npcEntryChoice || lifecycle || directorPatch);
+  const sceneTrackingExplicitlyNo = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === false);
+  const sceneTrackingExplicitlyYes = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === true);
+  const allowJevStateMutations = !jevUsed ? false : sceneChanged ? sceneTrackingExplicitlyYes : Boolean(tensionScore !== null || relationshipScore !== null || clockChoice || npcEntryChoice || lifecycle);
+  const allowDirectorPatch = Boolean(directorPatch && !sceneTrackingExplicitlyNo);
+  const allowSpatialOnly = Boolean(directorPatch?.space && sceneTrackingExplicitlyNo);
   const allowConcreteClaims = claimExtracted !== false;
-  if (allowStateUpdate) {
-    if (directorPatch && allowConcreteClaims) {
-      if (directorPatch.location !== undefined)
-        patch.location = directorPatch.location;
-      if (directorPatch.dangerDelta)
-        patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
-      if (directorPatch.charactersAdd?.length)
-        patch.charactersAdd = directorPatch.charactersAdd;
-      if (directorPatch.charactersRemove?.length)
-        patch.charactersRemove = directorPatch.charactersRemove;
-      if (directorPatch.hookAdd)
-        patch.hook = { label: directorPatch.hookAdd, stale: false };
-      if (directorPatch.hookResolve)
-        patch.hookResolve = directorPatch.hookResolve;
-      if (directorPatch.pressureAdd)
-        patch.pressure = { label: directorPatch.pressureAdd, status: "active" };
-      if (directorPatch.pressureResolve)
-        patch.pressure = { label: directorPatch.pressureResolve, status: "resolved" };
-      if (directorPatch.clockAdvanceMinutes)
-        patch.clockAdvanceMinutes = directorPatch.clockAdvanceMinutes;
-      if (directorPatch.relationshipDelta) {
-        patch.relationship = {
-          character: directorPatch.relationshipDelta.character,
-          stance: directorPatch.relationshipDelta.delta
-        };
-      }
+  if (allowDirectorPatch && directorPatch && allowConcreteClaims) {
+    if (directorPatch.location !== undefined)
+      patch.location = directorPatch.location;
+    if (directorPatch.dangerDelta)
+      patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
+    if (directorPatch.charactersAdd?.length)
+      patch.charactersAdd = directorPatch.charactersAdd;
+    if (directorPatch.charactersRemove?.length)
+      patch.charactersRemove = directorPatch.charactersRemove;
+    if (directorPatch.hookAdd)
+      patch.hook = { label: directorPatch.hookAdd, stale: false };
+    if (directorPatch.hookResolve)
+      patch.hookResolve = directorPatch.hookResolve;
+    if (directorPatch.pressureAdd)
+      patch.pressure = { label: directorPatch.pressureAdd, status: "active" };
+    if (directorPatch.pressureResolve)
+      patch.pressure = { label: directorPatch.pressureResolve, status: "resolved" };
+    if (directorPatch.clockAdvanceMinutes)
+      patch.clockAdvanceMinutes = directorPatch.clockAdvanceMinutes;
+    if (directorPatch.relationshipDelta) {
+      patch.relationship = {
+        character: directorPatch.relationshipDelta.character,
+        stance: directorPatch.relationshipDelta.delta
+      };
     }
-    if (tensionScore !== null) {
+    if (directorPatch.space) {
+      patch.spatialPatch = directorPatch.space;
+    }
+  } else if (allowSpatialOnly && directorPatch?.space && allowConcreteClaims) {
+    patch.spatialPatch = directorPatch.space;
+  }
+  if (allowJevStateMutations || allowDirectorPatch) {
+    if (allowJevStateMutations && tensionScore !== null) {
       const delta = Math.round(tensionScore - 2);
       if (delta !== 0)
         patch.tension = clampLevel(state.tension + delta, state.tension);
-    } else if (directorPatch?.tensionDelta) {
+    } else if (allowDirectorPatch && directorPatch?.tensionDelta) {
       patch.tension = clampLevel(state.tension + directorPatch.tensionDelta, state.tension);
     }
-    if (relationshipScore !== null && !patch.relationship) {
+    if (allowJevStateMutations && relationshipScore !== null && !patch.relationship) {
       const delta = Math.round(relationshipScore - 2);
       if (delta !== 0) {
         const target = cleanLabel(extras.activeCharacterName) || "scene";
         patch.relationship = { character: target, stance: delta };
       }
     }
-    if (clockChoice && !patch.clockAdvanceMinutes) {
+    if (allowJevStateMutations && clockChoice && !patch.clockAdvanceMinutes) {
       const minutes = CLOCK_MINUTES[clockChoice] ?? 0;
       if (minutes > 0)
         patch.clockAdvanceMinutes = minutes;
     }
-    if (allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
+    if (allowJevStateMutations && allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
       patch.hook = { label: "A new character has entered the scene", stale: false };
     }
-    const label = validateThreadLabel(threadLabel);
-    if (label && allowConcreteClaims) {
-      const status = lifecycle ? THREAD_STATUS[lifecycle] : !jevUsed ? "open" : undefined;
-      if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
-        patch.thread = { label, status };
-      }
+  }
+  const label = validateThreadLabel(threadLabel);
+  if (label && allowConcreteClaims && !sceneTrackingExplicitlyNo) {
+    const status = lifecycle ? THREAD_STATUS[lifecycle] : allowJevStateMutations || allowDirectorPatch || !jevUsed ? "open" : undefined;
+    if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
+      patch.thread = { label, status };
     }
   }
   if (Object.keys(patch).length === 0) {
@@ -3039,6 +3522,64 @@ function forkWorldStateDocument(doc, forkedAtMessageId) {
     checkpoints: trimmed
   };
 }
+function formatSpatialActorSummary(actor) {
+  const details = [
+    actor.posture || null,
+    actor.orientation || null,
+    actor.holding ? `holding ${actor.holding}` : null
+  ].filter(Boolean);
+  return details.length ? `${actor.name} (${details.join("; ")})` : actor.name;
+}
+function projectSpatialState(state, includeSetting = true) {
+  const space = state.space ?? defaultPhysicalSpace();
+  const hasContent = Boolean(space.layoutNotes || space.zones.length || space.actors.length || space.objects.length);
+  if (!hasContent)
+    return null;
+  const lines = [];
+  if (includeSetting && state.location)
+    lines.push(`Setting: ${state.location}`);
+  if (space.layoutNotes)
+    lines.push(`Layout: ${space.layoutNotes}`);
+  const orderedZones = [...space.zones];
+  const seenZones = new Set(orderedZones.map((z) => z.toLowerCase()));
+  for (const actor of space.actors) {
+    if (actor.zone && !seenZones.has(actor.zone.toLowerCase())) {
+      orderedZones.push(actor.zone);
+      seenZones.add(actor.zone.toLowerCase());
+    }
+  }
+  for (const object of space.objects) {
+    if (object.zone && !seenZones.has(object.zone.toLowerCase())) {
+      orderedZones.push(object.zone);
+      seenZones.add(object.zone.toLowerCase());
+    }
+  }
+  for (const zone of orderedZones) {
+    const key = zone.toLowerCase();
+    const actorsInZone = space.actors.filter((actor) => actor.zone.toLowerCase() === key);
+    const objectsInZone = space.objects.filter((object) => object.zone.toLowerCase() === key);
+    const segments = [];
+    if (actorsInZone.length)
+      segments.push(actorsInZone.map(formatSpatialActorSummary).join(", "));
+    if (objectsInZone.length) {
+      segments.push(`Props: ${objectsInZone.map((o) => o.state ? `${o.name} (${o.state})` : o.name).join(", ")}`);
+    }
+    lines.push(segments.length ? `- ${zone}: ${segments.join(" \xB7 ")}` : `- ${zone}: (empty)`);
+  }
+  const unassignedActors = space.actors.filter((actor) => !actor.zone);
+  const unassignedObjects = space.objects.filter((object) => !object.zone);
+  if (unassignedActors.length || unassignedObjects.length) {
+    const segments = [];
+    if (unassignedActors.length)
+      segments.push(unassignedActors.map(formatSpatialActorSummary).join(", "));
+    if (unassignedObjects.length) {
+      segments.push(`Props: ${unassignedObjects.map((o) => o.state ? `${o.name} (${o.state})` : o.name).join(", ")}`);
+    }
+    lines.push(`- Unassigned: ${segments.join(" \xB7 ")}`);
+  }
+  return lines.join(`
+`);
+}
 function projectWorldState(state) {
   const lines = [];
   if (state.location)
@@ -3065,6 +3606,10 @@ function projectWorldState(state) {
       lines.push(`Relationship shifts: ${notable.map((relationship) => `${relationship.character} ${relationship.stance > 0 ? "+" : ""}${relationship.stance}`).join(", ")}`);
     }
   }
+  const spatial = projectSpatialState(state, false);
+  if (spatial)
+    lines.push(`Physical space:
+${spatial}`);
   return lines.join(`
 `);
 }
@@ -3102,9 +3647,12 @@ var chatUserIds = new Map;
 var activeUserChats = new Map;
 var activeLivePhases = new Map;
 var directorBusy = new KeyedOperationLock;
+var spatialSyncBusy = new KeyedOperationLock;
 var runLogWrites = new Map;
 var interceptorRegistered = false;
 var activeGenerationIds = new Map;
+var generationSpatialContexts = new Map;
+var BACKGROUND_SPATIAL_SYNC_TIMEOUT_MS = 20000;
 var pendingCommits = new Map;
 var generationRunIds = new Map;
 var COMPACTED_DIRECTOR_HISTORY_LIMIT = 6;
@@ -3795,7 +4343,8 @@ async function prepareController(settings, messages, context, chatId, userId, ge
   const jevIncludesCharacter = settings.jev.includeCharacter && !!character;
   const jevIncludesPersona = settings.jev.includeUserPersona && !!persona;
   const worldStateText = projectWorldState(worldState);
-  const includeSceneStateInDirector = settings.worldStateEnabled && settings.injectWorldStateToDirector && worldState.turn > 0;
+  const hasSpatialState = projectSpatialState(worldState) !== null;
+  const includeSceneStateInDirector = settings.worldStateEnabled && settings.injectWorldStateToDirector && (worldState.turn > 0 || hasSpatialState);
   const rejectedSwipe = generationType === "swipe" || generationType === "regenerate" ? extractRejectedSwipe(context) : null;
   const regenFeedback = generationType === "swipe" || generationType === "regenerate" ? extractRegenFeedback(context) : null;
   const contextMessages = [
@@ -3833,7 +4382,9 @@ async function prepareController(settings, messages, context, chatId, userId, ge
     oneShotNote: chatNotes.oneShotNote,
     rejectedSwipe,
     regenFeedback,
-    worldStateEnabled: settings.worldStateEnabled
+    worldStateEnabled: settings.worldStateEnabled,
+    spatialTrackingEnabled: settings.spatialTrackingEnabled,
+    worldLocationMissing: settings.worldStateEnabled && !worldState.location
   });
   controllerMessages.splice(-1, 0, ...currentUserMessages);
   const latestPlayerAction = latestPlayerChatMessage(messages);
@@ -3874,7 +4425,7 @@ async function prepareController(settings, messages, context, chatId, userId, ge
       directorNotes: combinedJevNotes,
       rejectedSwipe,
       regenFeedback,
-      worldState: worldState.turn > 0 ? worldStateText : null
+      worldState: worldState.turn > 0 || hasSpatialState ? worldStateText : null
     }
   };
 }
@@ -3907,7 +4458,9 @@ function applyContextFilter(base, settings, messages, context, generationType, d
     oneShotNote: base.chatNotes.oneShotNote,
     rejectedSwipe: base.rejectedSwipe,
     regenFeedback: base.regenFeedback,
-    worldStateEnabled: settings.worldStateEnabled
+    worldStateEnabled: settings.worldStateEnabled,
+    spatialTrackingEnabled: settings.spatialTrackingEnabled,
+    worldLocationMissing: settings.worldStateEnabled && !base.worldState.location
   });
   controllerMessages.splice(-1, 0, ...base.currentUserMessages);
   return {
@@ -4073,6 +4626,18 @@ async function handleInterceptor(messages, context) {
   const settings = await loadSettings(userId);
   const chatNotes = await loadChatNotes(chatId, userId);
   const forcedByUser = chatNotes.forceNextTurn || Boolean(chatNotes.oneShotNote.trim());
+  const latestActionMsg = latestPlayerChatMessage(messages);
+  const latestPlayerActionText = latestActionMsg ? serializeContent(latestActionMsg.content).trim() || null : null;
+  const lastHistoryMsg = messages.filter((m) => m.__isChatHistory === true || typeof m.sourceMessageId === "string").at(-1);
+  const lastHistoryMsgId = typeof lastHistoryMsg?.sourceMessageId === "string" ? lastHistoryMsg.sourceMessageId : null;
+  if (userId && chatId && generationId && settings.worldStateEnabled && settings.spatialTrackingEnabled && settings.backgroundSpatialSync) {
+    generationSpatialContexts.set(generationCommitKey(userId, chatId, generationId), {
+      latestPlayerAction: latestPlayerActionText,
+      userName: "User",
+      characterName: "Character",
+      parentMessageId: lastHistoryMsgId
+    });
+  }
   if (!shouldInterceptGeneration(settings, generationType).intercept)
     return messages;
   const hasMatchingActiveGen = Boolean(userId && chatId && generationId && activeGenerationIds.get(generationChatKey(userId, chatId)) === generationId);
@@ -4160,6 +4725,14 @@ async function handleInterceptor(messages, context) {
     prepared = await prepareController(settings, messages, context, chatId, userId, generationType, jevRun.enabled && settings.jev.includeWorldInfoEntries, { chatNotes });
     worldDoc = prepared.worldDoc;
     worldState = prepared.worldState;
+    if (userId && chatId && generationId && settings.worldStateEnabled && settings.spatialTrackingEnabled && settings.backgroundSpatialSync) {
+      generationSpatialContexts.set(generationCommitKey(userId, chatId, generationId), {
+        latestPlayerAction: prepared.stateContext.latestPlayerAction ?? latestPlayerActionText,
+        userName: prepared.identity.userName || "User",
+        characterName: prepared.identity.characterName || "Character",
+        parentMessageId: lastHistoryMsgId
+      });
+    }
     turnTrace.worldStateBeforeJson = jsonText(worldState);
     worldInfoDiagnostics = prepared.worldInfoDiagnostics;
     if (jevRun.enabled) {
@@ -4280,7 +4853,7 @@ async function handleInterceptor(messages, context) {
         };
         if (repaired.directive) {
           directive = repaired.directive;
-          threadLabel = repaired.threadLabel;
+          threadLabel = repaired.threadLabel ?? threadLabel;
           statePatch = repaired.statePatch ?? statePatch;
           emitTurnPhase(userId, chatId, "verifying", "Rechecking repaired note\u2026");
           const recheck = await runGatePhase("verify", {
@@ -4333,13 +4906,17 @@ async function handleInterceptor(messages, context) {
       }), userId, settings);
       return messages;
     }
+    const effectiveStatePatch = statePatch && !settings.spatialTrackingEnabled ? (() => {
+      const { space: _dropped, ...rest } = statePatch;
+      return Object.keys(rest).length ? rest : null;
+    })() : statePatch;
     const canCommitWorldState = Boolean(settings.worldStateEnabled && chatId && (!jevRun.enabled || turnTrace.verificationVerdict === "clean"));
     const shouldUpdateNotes = Boolean(chatId && (chatNotes.oneShotNote.trim() || chatNotes.forceNextTurn || chatNotes.turnsSinceDirector > 0));
     let committedState = null;
     if (canCommitWorldState) {
       committedState = commitWorldState(worldState, verifyRecords, threadLabel, {
         gateRecords,
-        directorPatch: statePatch,
+        directorPatch: effectiveStatePatch,
         activeCharacterName: prepared.characterName,
         jevUsed: jevRun.enabled
       });
@@ -4348,14 +4925,12 @@ async function handleInterceptor(messages, context) {
     }
     if (canCommitWorldState || shouldUpdateNotes) {
       if (userId && chatId && generationId && activeGenerationIds.get(generationChatKey(userId, chatId)) === generationId) {
-        const lastMsg = messages.filter((m) => m.__isChatHistory === true || typeof m.sourceMessageId === "string").at(-1);
-        const parentMessageId = typeof lastMsg?.sourceMessageId === "string" ? lastMsg.sourceMessageId : null;
         pendingCommits.set(generationCommitKey(userId, chatId, generationId), {
           userId,
           chatId,
           doc: canCommitWorldState ? worldDoc : null,
           nextState: committedState,
-          parentMessageId,
+          parentMessageId: lastHistoryMsgId,
           consumeOneShot: Boolean(chatNotes.oneShotNote.trim()),
           consumeForce: chatNotes.forceNextTurn,
           resetCadence: chatNotes.turnsSinceDirector > 0,
@@ -4371,7 +4946,9 @@ async function handleInterceptor(messages, context) {
     const allRecords = applyComputedGates(jevDiagnostics.phases.flatMap((phase) => phase.gates), settings, { status: jevDiagnostics.status, error: jevDiagnostics.error });
     turnTrace.finalDirective = directive;
     turnTrace.directiveDisposition = "injected";
-    const injected = { role: settings.injectionRole, content: buildInjectedDirective(directive) };
+    const spatialSnapshot = committedState ?? (settings.worldStateEnabled && settings.spatialTrackingEnabled && effectiveStatePatch?.space ? applyWorldStatePatch(worldState, { spatialPatch: effectiveStatePatch.space }, worldState.turn) : worldState);
+    const spatialBlock = settings.worldStateEnabled && settings.spatialTrackingEnabled && settings.injectSpatialInDirectorBlock ? projectSpatialState(spatialSnapshot) : null;
+    const injected = { role: settings.injectionRole, content: buildInjectedDirective(directive, spatialBlock) };
     const { messages: nextMessages, insertedIndex } = insertInjectedDirective(messages, injected, settings);
     await recordTurnRun(makeRunBase("success", startedAt, {
       channel: "director",
@@ -4601,6 +5178,72 @@ spindle.on?.("GENERATION_STARTED", (payload, eventUserId) => {
   }
   activeGenerationIds.set(chatKey, generationId);
 });
+async function runBackgroundSpatialSync(options) {
+  const { userId, chatId, generationId, messageId, swipeId, assistantReply, spatialContext } = options;
+  if (!permissionHas("generation"))
+    return;
+  const settings = await loadSettings(userId);
+  if (!settings.worldStateEnabled || !settings.spatialTrackingEnabled || !settings.backgroundSpatialSync)
+    return;
+  const connection = await getConnection(settings.connectionId, userId);
+  const target = resolveControllerTarget(settings, connection);
+  if (!target.ok)
+    return;
+  const lockKey = directorBusyKey(userId, chatId);
+  if (!spatialSyncBusy.acquire(lockKey))
+    return;
+  const controller = new AbortController;
+  const timer = setTimeout(() => controller.abort(), BACKGROUND_SPATIAL_SYNC_TIMEOUT_MS);
+  try {
+    const beforeDoc = await loadWorldStateDocument(storageApi(), chatId, userId, true);
+    const messages = buildBackgroundSpatialSyncMessages({
+      previousSpatialSummary: projectSpatialState(beforeDoc.state),
+      location: beforeDoc.state.location,
+      latestPlayerAction: spatialContext?.latestPlayerAction ?? null,
+      assistantReply,
+      userName: spatialContext?.userName || "User",
+      characterName: spatialContext?.characterName || "Character"
+    });
+    const response = await spindle.generate.raw({
+      provider: target.provider,
+      model: target.model,
+      connection_id: target.connectionId,
+      userId,
+      messages,
+      parameters: { temperature: 0.1 },
+      reasoning: { source: "off" },
+      signal: controller.signal
+    });
+    const activeGen = activeGenerationIds.get(generationChatKey(userId, chatId));
+    if (activeGen && activeGen !== generationId)
+      return;
+    const spatialPatch = parseSpatialPatchFromResponse(response);
+    if (!spatialPatch)
+      return;
+    const latestDoc = await loadWorldStateDocument(storageApi(), chatId, userId, true);
+    const nextSpace = applySpatialPatch(latestDoc.state.space, spatialPatch, latestDoc.state.turn, Boolean(latestDoc.state.lockedFields.space));
+    const nextState = { ...latestDoc.state, space: nextSpace, updatedAt: Date.now() };
+    const updatedDoc = messageId ? recordWorldStateCheckpoint(latestDoc, {
+      messageId,
+      swipeId,
+      parentMessageId: spatialContext?.parentMessageId ?? null,
+      state: nextState,
+      committedAt: Date.now()
+    }) : { ...latestDoc, state: nextState };
+    await saveWorldStateDocument(storageApi(), chatId, updatedDoc, userId);
+    send({
+      type: "world_state_updated",
+      chatId,
+      worldState: updatedDoc.state,
+      checkpointCount: updatedDoc.checkpoints.length
+    }, userId);
+  } catch (error) {
+    spindle.log.warn(`LumiWorld background spatial sync skipped: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    clearTimeout(timer);
+    spatialSyncBusy.release(lockKey);
+  }
+}
 spindle.on?.("GENERATION_ENDED", (payload, eventUserId) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
@@ -4612,23 +5255,45 @@ spindle.on?.("GENERATION_ENDED", (payload, eventUserId) => {
   const commitKey = generationCommitKey(eventUserId, chatId, generationId);
   const pending = pendingCommits.get(commitKey);
   pendingCommits.delete(commitKey);
+  const spatialContext = generationSpatialContexts.get(commitKey) ?? null;
+  generationSpatialContexts.delete(commitKey);
   const runId = generationRunIds.get(commitKey);
   generationRunIds.delete(commitKey);
   const event = payload;
   const failed = !!event.error;
+  const replyText = typeof event.content === "string" ? event.content : null;
   const messageId = typeof event.messageId === "string" && event.messageId.trim() ? event.messageId.trim() : null;
   const swipeId = Number.isFinite(Number(event.swipeId ?? event.swipe_id)) ? Math.max(0, Math.floor(Number(event.swipeId ?? event.swipe_id))) : 0;
   const hasWorldCommit = Boolean(pending?.nextState && pending?.doc);
   const patch = {
     generationOutcome: failed ? "failed" : "completed",
     generationError: failed ? String(event.error) : null,
-    finalReply: typeof event.content === "string" ? event.content : null,
+    finalReply: replyText,
     messageId,
     worldStateOutcome: hasWorldCommit ? failed ? "discarded" : "saved" : "not_used"
   };
-  if (failed || !pending) {
+  if (failed) {
     if (runId)
       patchRunTrace(eventUserId, runId, patch);
+    return;
+  }
+  const triggerBackgroundSync = () => {
+    if (replyText && replyText.trim()) {
+      runBackgroundSpatialSync({
+        userId: eventUserId,
+        chatId,
+        generationId,
+        messageId,
+        swipeId,
+        assistantReply: replyText,
+        spatialContext
+      });
+    }
+  };
+  if (!pending) {
+    if (runId)
+      patchRunTrace(eventUserId, runId, patch);
+    triggerBackgroundSync();
     return;
   }
   const tasks = [];
@@ -4667,7 +5332,7 @@ spindle.on?.("GENERATION_ENDED", (payload, eventUserId) => {
   Promise.all(tasks).then(() => {
     if (runId)
       return patchRunTrace(eventUserId, runId, patch);
-  }).catch((error) => {
+  }).then(() => triggerBackgroundSync()).catch((error) => {
     spindle.log.warn(`LumiWorld could not commit post-generation state: ${error instanceof Error ? error.message : String(error)}`);
     if (runId)
       patchRunTrace(eventUserId, runId, { ...patch, worldStateOutcome: hasWorldCommit ? "save_failed" : "not_used" });
@@ -4685,6 +5350,7 @@ spindle.on?.("GENERATION_STOPPED", (payload, eventUserId) => {
   const pending = pendingCommits.get(commitKey);
   const hadPendingState = Boolean(pending?.nextState);
   pendingCommits.delete(commitKey);
+  generationSpatialContexts.delete(commitKey);
   const runId = generationRunIds.get(commitKey);
   generationRunIds.delete(commitKey);
   if (runId)

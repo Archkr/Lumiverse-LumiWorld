@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { JevGateRecord } from "./shared";
 import {
   applyManualWorldStateEdit,
+  applySpatialPatch,
   applyWorldStatePatch,
   commitWorldState,
   defaultWorldState,
@@ -11,6 +12,7 @@ import {
   loadWorldState,
   normalizeWorldState,
   normalizeWorldStateDocument,
+  projectSpatialState,
   projectWorldState,
   recordWorldStateCheckpoint,
   resolveBaselineForGeneration,
@@ -254,6 +256,79 @@ describe("committing gate decisions", () => {
     expect(committed.turn).toBe(1);
     expect(committed.tension).toBe(0);
   });
+
+  test("commits Director state_patch, spatial blocking, and thread_label under Jev Core gates", () => {
+    const committed = commitWorldState(
+      defaultWorldState(),
+      [
+        // Default Core Jev preset: scene_state_tracking enabled, thread_lifecycle disabled.
+        record({ gateId: "scene_state_tracking", value: true, probability: 0.92 }),
+      ],
+      "Orsay City plaza ambush",
+      {
+        jevUsed: true,
+        directorPatch: {
+          dangerDelta: 1,
+          tensionDelta: 1,
+          charactersAdd: ["Ninetales"],
+          hookAdd: "Riot drops to block the harbor escape route",
+          space: {
+            layoutNotes: "Open cobblestone plaza outside the mall's glass doors",
+            actorsUpsert: [
+              { name: "Steven", zone: "plaza center", posture: "standing", holding: "Poké Ball belt" },
+              { name: "Ninja Riot", zone: "harbor steps top", posture: "landing from overhang", holding: "" },
+            ],
+          },
+        },
+      },
+    );
+    expect(committed.danger).toBe(1);
+    expect(committed.tension).toBe(1);
+    expect(committed.characters).toEqual(["Ninetales"]);
+    expect(committed.hooks.map((h) => h.label)).toContain("Riot drops to block the harbor escape route");
+    expect(committed.threads.map((t) => t.label)).toEqual(["Orsay City plaza ambush"]);
+    expect(committed.threads[0]!.status).toBe("open");
+    expect(committed.space.layoutNotes).toContain("Open cobblestone plaza");
+    expect(committed.space.zones).toEqual(["plaza center", "harbor steps top"]);
+    expect(committed.space.actors).toHaveLength(2);
+  });
+
+  test("still applies Director state_patch when scene_state_tracking falls back and keeps spatial updates when scene_state_tracking is false", () => {
+    const fallbackCommitted = commitWorldState(
+      defaultWorldState(),
+      [record({ gateId: "scene_state_tracking", value: true, usedFallback: true })],
+      "Harbor chase",
+      {
+        jevUsed: true,
+        directorPatch: {
+          tensionDelta: 1,
+          charactersAdd: ["Ninetales"],
+          space: { actorsUpsert: [{ name: "Steven", zone: "plaza center", posture: "standing" }] },
+        },
+      },
+    );
+    expect(fallbackCommitted.tension).toBe(1);
+    expect(fallbackCommitted.characters).toEqual(["Ninetales"]);
+    expect(fallbackCommitted.threads.map((t) => t.label)).toEqual(["Harbor chase"]);
+    expect(fallbackCommitted.space.actors).toHaveLength(1);
+
+    const spatialOnly = commitWorldState(
+      defaultWorldState(),
+      [record({ gateId: "scene_state_tracking", value: false })],
+      "Harbor chase",
+      {
+        jevUsed: true,
+        directorPatch: {
+          tensionDelta: 2,
+          space: { actorsUpsert: [{ name: "Steven", zone: "plaza center", posture: "crouching" }] },
+        },
+      },
+    );
+    expect(spatialOnly.tension).toBe(0);
+    expect(spatialOnly.threads).toHaveLength(0);
+    expect(spatialOnly.space.actors).toHaveLength(1);
+    expect(spatialOnly.space.actors[0]!.posture).toBe("crouching");
+  });
 });
 
 describe("state projection", () => {
@@ -347,5 +422,53 @@ describe("persistence", () => {
     const rolled = rollbackWorldStateForDeletedMessages(doc, ["m2"]);
     expect(rolled.state.location).toBe("Pier");
     expect(rolled.checkpoints).toHaveLength(1);
+  });
+
+  test("tracks physical space zones, actor postures, locks, props, and zone-grouped projection", () => {
+    let state = applyWorldStatePatch(defaultWorldState(), {
+      location: "Dim Study",
+      spatialPatch: {
+        layoutNotes: "Desk faces doorway across a 12ft rug",
+        zonesAdd: ["Oak Desk", "Doorway"],
+        actorsUpsert: [
+          { name: "Ada", zone: "Oak Desk", posture: "sitting on edge", orientation: "facing Alex", holding: "letter" },
+          { name: "Alex", zone: "Doorway", posture: "standing rigid", orientation: "facing Ada", holding: "doorknob" },
+        ],
+        objectsUpsert: [{ name: "Brass Lantern", zone: "Oak Desk", state: "lit" }],
+      },
+    }, 1);
+
+    const spatial = projectSpatialState(state)!;
+    expect(spatial).toContain("Setting: Dim Study");
+    expect(spatial).toContain("Layout: Desk faces doorway across a 12ft rug");
+    expect(spatial).toContain("- Oak Desk: Ada (sitting on edge; facing Alex; holding letter) · Props: Brass Lantern (lit)");
+    expect(spatial).toContain("- Doorway: Alex (standing rigid; facing Ada; holding doorknob)");
+    expect(projectWorldState(state)).toContain("Physical space:");
+
+    // Lock Alex and room space, then apply automatic patch: locked actor & layout must stay untouched while Ada updates.
+    const alexId = state.space.actors.find((a) => a.name === "Alex")!.id;
+    state = applyManualWorldStateEdit(state, {
+      toggleActorLock: { id: alexId, locked: true },
+      toggleLock: { field: "space", locked: true },
+    });
+    state = {
+      ...state,
+      space: applySpatialPatch(state.space, {
+        layoutNotes: "Should not overwrite locked layout",
+        actorsUpsert: [
+          { name: "Alex", zone: "Oak Desk", posture: "teleported" },
+          { name: "Ada", posture: "standing up" },
+        ],
+      }, 2, Boolean(state.lockedFields.space)),
+    };
+    const alexAfter = state.space.actors.find((a) => a.name === "Alex")!;
+    const adaAfter = state.space.actors.find((a) => a.name === "Ada")!;
+    expect(state.space.layoutNotes).toBe("Desk faces doorway across a 12ft rug");
+    expect(alexAfter.zone).toBe("Doorway");
+    expect(alexAfter.posture).toBe("standing rigid");
+    // Ada merged only posture, keeping her existing zone, orientation, and holding!
+    expect(adaAfter.posture).toBe("standing up");
+    expect(adaAfter.holding).toBe("letter");
+    expect(adaAfter.zone).toBe("Oak Desk");
   });
 });

@@ -148,6 +148,7 @@ function expandGate(root: HTMLElement, gateId: string): void {
 
 beforeEach(() => {
   if (!(globalThis as any).document) throw new Error("jsdom did not install a document");
+  document.body.replaceChildren();
   scheduled = [];
 });
 
@@ -346,7 +347,6 @@ describe("Drawer scroll position", () => {
 describe("Jev drawer section", () => {
   test("stays collapsed while Jev is disabled", () => {
     const harness = mount(makeState());
-    expect(harness.root.textContent).toContain("Jev decides whether a turn needs the Director");
     expect(harness.root.textContent).toContain("Director-only baseline");
     // The connection card stays collapsed until the feature is switched on.
     expect(labelled(harness.root, "Decision connection")).toBeNull();
@@ -524,11 +524,11 @@ describe("drawer views", () => {
     return [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
   }
 
-  test("registers three views (Director, World, Jev) inside the single drawer tab", () => {
+  test("registers three views (World, Director, Jev) inside the single drawer tab", () => {
     const harness = mount(makeState());
     const list = harness.root.querySelector('[role="tablist"]');
     expect(list).not.toBeNull();
-    expect(tabs(harness.root).map((tab) => tab.textContent)).toEqual(["Director", "World", "Jev"]);
+    expect(tabs(harness.root).map((tab) => tab.textContent)).toEqual(["World", "Director", "Jev"]);
     expect(harness.root.querySelectorAll("[data-lw-view]")).toHaveLength(3);
     harness.destroy();
   });
@@ -562,17 +562,17 @@ describe("drawer views", () => {
     harness.destroy();
   });
 
-  test("opens on Director and switches to World and Jev on click", () => {
+  test("opens on World and switches to Director and Jev on click", () => {
     const harness = mount(makeState());
     const { director, jev } = views(harness.root);
     const world = harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!;
-    expect(director.hidden).toBe(false);
-    expect(world.hidden).toBe(true);
+    expect(world.hidden).toBe(false);
+    expect(director.hidden).toBe(true);
     expect(jev.hidden).toBe(true);
 
-    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
-    expect(views(harness.root).director.hidden).toBe(true);
-    expect(harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!.hidden).toBe(false);
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
+    expect(views(harness.root).director.hidden).toBe(false);
+    expect(harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!.hidden).toBe(true);
 
     harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(views(harness.root).director.hidden).toBe(true);
@@ -594,12 +594,12 @@ describe("drawer views", () => {
     const harness = mount(makeState());
     const first = tabs(harness.root)[0]!;
     first.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-    expect(harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!.hidden).toBe(false);
+    expect(views(harness.root).director.hidden).toBe(false);
     tabs(harness.root)[1]!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     expect(views(harness.root).jev.hidden).toBe(false);
     tabs(harness.root)[2]!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
     tabs(harness.root)[1]!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
-    expect(views(harness.root).director.hidden).toBe(false);
+    expect(harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!.hidden).toBe(false);
     harness.destroy();
   });
 
@@ -696,12 +696,13 @@ describe("drawer views", () => {
     const harness = mount(makeState({
       settings: settings({ enabled: true, jev: { ...DEFAULT_SETTINGS.jev, enabled: false } }),
     }));
-    // The header owns one master switch, and it follows the active view.
+    // The header owns one master switch, and it follows the active view (default: World).
+    expect(labelled(harness.root, "Enable World State")).not.toBeNull();
+    expect(labelled(harness.root, "Enable Director")).toBeNull();
+
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     expect(labelled(harness.root, "Enable Director")).not.toBeNull();
     expect(labelled(harness.root, "Enable Jev")).toBeNull();
-
-    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
-    expect(labelled(harness.root, "Enable World State")).not.toBeNull();
 
     harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(labelled(harness.root, "Enable Jev")).not.toBeNull();
@@ -713,6 +714,7 @@ describe("drawer views", () => {
     const harness = mount(makeState({
       settings: settings({ enabled: true, jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }),
     }));
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     const director = labelled(harness.root, "Enable Director") as HTMLInputElement;
     expect(director.checked).toBe(true);
     harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
@@ -723,6 +725,7 @@ describe("drawer views", () => {
 
   test("updates the mounted switch when backend settings change", () => {
     const harness = mount(makeState());
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     expect((labelled(harness.root, "Enable Director") as HTMLInputElement).checked).toBe(false);
     harness.push({ type: "state", state: makeState({ settings: settings({ enabled: true }) }) });
     expect((labelled(harness.root, "Enable Director") as HTMLInputElement).checked).toBe(true);
@@ -743,6 +746,8 @@ describe("drawer views", () => {
       settings: settings({ enabled: true, jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }),
     }));
     const status = () => harness.root.querySelector<HTMLElement>("[data-lw-header-status]")!;
+    expect(status().textContent).toBe("Ready · awaiting first turn");
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     expect(status().textContent).toBe("Setup needed");
     harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(status().textContent).toBe("Ready");
@@ -788,21 +793,21 @@ describe("drawer views", () => {
   test("re-points the tagline when the view changes", () => {
     const harness = mount(makeState());
     const intro = () => harness.root.querySelector<HTMLElement>("[data-lw-intro]")!;
-    expect(intro().textContent).toContain("private Director note");
-    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
-    expect(intro().textContent).toContain("persistent scene state");
+    expect(intro().textContent).toContain("spatial map");
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
+    expect(intro().textContent).toContain("Director connection");
     harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(intro().textContent).toContain("Gate the Director");
-    expect(intro().textContent).not.toContain("private Director note");
+    expect(intro().textContent).not.toContain("Director connection");
     harness.destroy();
   });
 
   test("names the header after the active view", () => {
     const harness = mount(makeState());
     const title = () => harness.root.querySelector(".lw-title")!.textContent;
-    expect(title()).toBe("Director");
-    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
     expect(title()).toBe("World");
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
+    expect(title()).toBe("Director");
     harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(title()).toBe("Jev");
     harness.destroy();
@@ -1264,6 +1269,7 @@ describe("v0.6 World tab, per-chat notes, injection controls, and Jev presets", 
         threads: [{ id: "t1", label: "Harbour debt", status: "open", lastAdvanced: 2 }],
         offscreenPressures: [{ id: "p1", label: "Patrol closing", status: "active", lastAdvanced: 3 }],
         relationships: [{ character: "Ada", stance: 2, updatedTurn: 2 }],
+        space: { layoutNotes: "", zones: [], actors: [], objects: [] },
         clockMinutes: 90, lockedFields: {}, updatedAt: 10,
       },
     }));
@@ -1294,22 +1300,93 @@ describe("v0.6 World tab, per-chat notes, injection controls, and Jev presets", 
     harness.destroy();
   });
 
-  test("saves per-chat notes, toggles force-next-turn, and applies Jev presets", () => {
-    const harness = mount(makeState({ activeChatId: "chat-1" }));
-    const oneShot = harness.root.querySelector<HTMLTextAreaElement>("[data-lw-one-shot-note]")!;
+  test("saves per-chat notes from World tab, toggles force-next-turn, and applies Jev presets", () => {
+    const harness = mount(makeState({
+      activeChatId: "chat-1",
+      settings: settings({ jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }),
+    }));
+    const worldView = harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!;
+    const directorView = harness.root.querySelector<HTMLElement>('[data-lw-view="director"]')!;
+    const jevView = harness.root.querySelector<HTMLElement>('[data-lw-view="jev"]')!;
+
+    // Per-chat steering lives on World; spatial tracking toggles live solely on Director (no duplicates).
+    const hasSwitch = (root: HTMLElement, label: string) => [...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+      .some((input) => input.getAttribute("aria-label") === label);
+    expect(hasSwitch(worldView, "Track physical space & postures")).toBe(false);
+    expect(hasSwitch(worldView, "Sync space after each reply (background)")).toBe(false);
+    expect(hasSwitch(directorView, "Track physical space & postures")).toBe(true);
+    expect(hasSwitch(directorView, "Sync space after each reply (background)")).toBe(true);
+
+    // Empty Story Ledger sections start collapsed on World.
+    const worldDetails = [...worldView.querySelectorAll<HTMLDetailsElement>("details.lw-card-details")];
+    expect(worldDetails.length).toBe(5);
+    expect(worldDetails.every((d) => !d.open)).toBe(true);
+
+    const oneShot = worldView.querySelector<HTMLTextAreaElement>("[data-lw-one-shot-note]")!;
     oneShot.value = "Drop the chandelier";
     oneShot.dispatchEvent(new dom.window.Event("input"));
     harness.advanceSave();
     expect(harness.sent.some((m) => m.type === "save_chat_notes" && m.patch.oneShotNote === "Drop the chandelier")).toBe(true);
 
-    harness.root.querySelector<HTMLButtonElement>("[data-lw-force-next]")!.click();
+    worldView.querySelector<HTMLButtonElement>("[data-lw-force-next]")!.click();
     expect(harness.sent.some((m) => m.type === "force_next_turn" && m.enabled === true)).toBe(true);
 
+    // Jev puts Last turn -> Quick presets -> Connection & context (collapsed when Ready) -> Decisions.
     harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
-    harness.root.querySelector<HTMLButtonElement>('[data-lw-jev-preset="strict"]')!.click();
+    const jevChildren = [...jevView.children];
+    expect(jevChildren[0]?.textContent).toContain("Last turn");
+    expect(jevChildren[1]?.textContent).toContain("Quick presets");
+    expect(jevChildren[2]?.textContent).toContain("Connection & context");
+    expect((jevChildren[2] as HTMLDetailsElement).open).toBe(false);
+    expect(jevChildren[3]?.textContent).toContain("Decisions");
+
+    jevView.querySelector<HTMLButtonElement>('[data-lw-jev-preset="strict"]')!.click();
     harness.advanceSave();
     const save = harness.sent.filter((m) => m.type === "save_settings").at(-1);
     expect(save?.type === "save_settings" && save.settings.jev?.minConfidence).toBe(0.65);
+    harness.destroy();
+  });
+
+  test("renders the Visual Zone Map in the World tab and dispatches actor moves, locks, and zone additions", () => {
+    const harness = mount(makeState({
+      activeChatId: "chat-1",
+      worldState: {
+        version: 2, turn: 2, location: "Dim Study", danger: 1, tension: 2,
+        characters: ["Ada"], hooks: [], threads: [], offscreenPressures: [], relationships: [],
+        space: {
+          layoutNotes: "Desk faces doorway",
+          zones: ["Oak Desk", "Doorway"],
+          actors: [
+            { id: "actor-ada", name: "Ada", zone: "Oak Desk", posture: "seated", orientation: "facing User", holding: "lantern", updatedTurn: 2 },
+            { id: "actor-user", name: "User", zone: "Doorway", posture: "standing", orientation: "facing Ada", holding: "", updatedTurn: 2 },
+          ],
+          objects: [{ id: "obj-lantern", name: "Brass Lantern", zone: "Oak Desk", state: "lit" }],
+        },
+        clockMinutes: 15, lockedFields: {}, updatedAt: 10,
+      },
+    }));
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
+    const map = harness.root.querySelector<HTMLElement>("[data-lw-space-map]")!;
+    expect(map).not.toBeNull();
+    expect(map.querySelectorAll("[data-lw-zone-tile]")).toHaveLength(2);
+    expect(map.textContent).toContain("seated");
+    expect(map.textContent).toContain("Brass Lantern");
+
+    // Lock Ada's position.
+    map.querySelector<HTMLButtonElement>('[data-lw-actor-lock="actor-ada"]')!.click();
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.toggleActorLock?.id === "actor-ada" && m.patch.toggleActorLock.locked)).toBe(true);
+
+    // Move User to Oak Desk via the inline zone dropdown.
+    const moveSel = map.querySelector<HTMLSelectElement>('[data-lw-actor-move="actor-user"]')!;
+    moveSel.value = "Oak Desk";
+    moveSel.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.upsertActor?.id === "actor-user" && m.patch.upsertActor.zone === "Oak Desk")).toBe(true);
+
+    // Add a new zone.
+    const zoneInput = harness.root.querySelector<HTMLInputElement>("[data-lw-add-zone-input]")!;
+    zoneInput.value = "Bay Window";
+    zoneInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.addZone === "Bay Window")).toBe(true);
     harness.destroy();
   });
 });

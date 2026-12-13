@@ -1421,4 +1421,78 @@ describe("v0.6 cache-friendly injection, World State ledger, per-chat notes, and
     expect(res).toBe(msgs);
     expect(sent.some((m) => m.type === "turn_phase" && m.phase === null)).toBe(true);
   });
+
+  test("bundles reconciled [Physical Space & Blocking] inside [LumiWorld Director] and runs optional background post-reply sync", async () => {
+    stored.set("global/settings.json", {
+      ...baseSettings,
+      worldStateEnabled: true,
+      spatialTrackingEnabled: true,
+      injectSpatialInDirectorBlock: true,
+      backgroundSpatialSync: true,
+    });
+    const origRaw = (globalThis as any).spindle.generate.raw;
+    let callNum = 0;
+    (globalThis as any).spindle.generate.raw = async (input: any) => {
+      callNum += 1;
+      generatedMessages.push(input.messages);
+      if (callNum === 1) {
+        return {
+          content: JSON.stringify({
+            director_note: "Have Ada set the lantern down and lean across the desk.",
+            state_patch: {
+              location: "Dim Study",
+              space: {
+                layout_notes: "Desk faces doorway",
+                zones_add: ["Oak Desk", "Doorway"],
+                actors_upsert: [
+                  { name: "Ada", zone: "Oak Desk", posture: "seated", orientation: "facing User", holding: "lantern" },
+                  { name: "User", zone: "Doorway", posture: "standing", orientation: "facing Ada" },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      // Second call: background post-reply sync extracting the assistant's movement.
+      return {
+        content: JSON.stringify({
+          spatial_patch: {
+            actors_upsert: [{ name: "Ada", zone: "Oak Desk", posture: "leaning forward on palms", holding: "none" }],
+            objects_upsert: [{ name: "Brass Lantern", zone: "Oak Desk", state: "resting on blotter" }],
+          },
+        }),
+      };
+    };
+    try {
+      beginGeneration("chat-space", "gen-sp1", "user-v6");
+      const result = await interceptor!(
+        [
+          { role: "system", content: "Base system" },
+          { role: "user", content: "I stay by the doorway.", __isChatHistory: true },
+        ],
+        { chatId: "chat-space", userId: "user-v6", generationType: "normal" },
+      );
+      const injected = result.messages[result.breakdown[0].messageIndex];
+      expect(injected.content).toContain("[LumiWorld Director]");
+      expect(injected.content).toContain("[Physical Space & Blocking]");
+      expect(injected.content).toContain("- Oak Desk: Ada (seated; facing User; holding lantern)");
+      expect(injected.content).toContain("- Doorway: User (standing; facing Ada)");
+
+      // Assistant reply lands -> triggers async background spatial sync.
+      emitEvent("GENERATION_ENDED", {
+        generationId: "gen-sp1",
+        chatId: "chat-space",
+        messageId: "msg-sp1",
+        content: "Ada sets the brass lantern on the blotter and leans forward on her palms.",
+      }, "user-v6");
+      await new Promise((r) => setTimeout(r, 20));
+
+      const doc = stored.get("chats/chat-space/world.json") as any;
+      expect(doc.state.space.actors.find((a: any) => a.name === "Ada").posture).toBe("leaning forward on palms");
+      expect(doc.state.space.objects[0].name).toBe("Brass Lantern");
+      expect(doc.checkpoints[0].state.space.objects[0].name).toBe("Brass Lantern");
+    } finally {
+      (globalThis as any).spindle.generate.raw = origRaw;
+    }
+  });
 });

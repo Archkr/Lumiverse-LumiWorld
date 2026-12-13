@@ -3,10 +3,10 @@ declare const spindle: import("lumiverse-spindle-types").SpindleAPI;
 import type { CharacterDTO, ConnectionProfileDTO, InterceptorResultDTO, LlmMessageDTO, PersonaDTO, DecisionConnectionProfileDTO, SpindleDecisionsAPI } from "lumiverse-spindle-types";
 import {
   BREAKDOWN_NAME, CONTROLLER_CONTEXT_LABEL_KEY, DEFAULT_CHAT_NOTES, KeyedOperationLock, DEFAULT_SETTINGS, appendRunLog,
-  buildControllerMessages, buildInjectedDirective, chatNotesPath, describeEmptyControllerResponse,
+  buildBackgroundSpatialSyncMessages, buildControllerMessages, buildInjectedDirective, chatNotesPath, describeEmptyControllerResponse,
   currentUserContextMessages, formatPromptForController, insertInjectedDirective, latestPlayerChatMessage,
   makeDirectivePreview, makeControllerContextMessage, makeJevDiagnostics, normalizeChatNotes, normalizeRunLog,
-  normalizeSettings, parseControllerOutputFromResponse,
+  normalizeSettings, parseControllerOutputFromResponse, parseSpatialPatchFromResponse,
   resolveControllerTarget, resolveIdentityMacros, resolveWorldInfoContextMessages,
   selectChatHistoryMessagesForController, selectControllerMessagesForController, shouldInterceptGeneration,
   type ChatNotesState, type DirectorStatePatch, type IdentityMacroValues, type JevGateRecord, type JevPhaseTrace,
@@ -22,9 +22,9 @@ import {
 } from "./gates";
 import { buildJevState, buildJevSmokeRequest, callJev, exceedsJevTokenBudget, type JevQuestions } from "./jev";
 import {
-  applyManualWorldStateEdit, commitWorldState, defaultWorldState, defaultWorldStateDocument, forkWorldStateDocument,
-  loadWorldStateDocument, projectWorldState, recordWorldStateCheckpoint, resolveBaselineForGeneration,
-  rollbackWorldStateForDeletedMessages, saveWorldStateDocument, syncWorldStateForSwipe,
+  applyManualWorldStateEdit, applySpatialPatch, applyWorldStatePatch, commitWorldState, defaultWorldState, defaultWorldStateDocument,
+  forkWorldStateDocument, loadWorldStateDocument, projectSpatialState, projectWorldState, recordWorldStateCheckpoint,
+  resolveBaselineForGeneration, rollbackWorldStateForDeletedMessages, saveWorldStateDocument, syncWorldStateForSwipe,
   type WorldState, type WorldStateDocument, type WorldStateManualEdit,
 } from "./world-state";
 import type { BackendToFrontend, FrontendState, FrontendToBackend, PermissionState } from "./types";
@@ -44,10 +44,19 @@ const chatUserIds = new Map<string, string>();
 const activeUserChats = new Map<string, string | null>();
 const activeLivePhases = new Map<string, LiveTurnPhase>();
 const directorBusy = new KeyedOperationLock();
+const spatialSyncBusy = new KeyedOperationLock();
 const runLogWrites = new Map<string, Promise<void>>();
 let interceptorRegistered = false;
 /** GENERATION_STARTED arrives before prompt assembly and supplies the ID when absent from interceptor context. */
 const activeGenerationIds = new Map<string, string>();
+interface PendingSpatialContext {
+  latestPlayerAction: string | null;
+  userName: string;
+  characterName: string;
+  parentMessageId: string | null;
+}
+const generationSpatialContexts = new Map<string, PendingSpatialContext>();
+const BACKGROUND_SPATIAL_SYNC_TIMEOUT_MS = 20_000;
 interface PendingGenerationCommit {
   userId: string;
   chatId: string;
@@ -903,7 +912,8 @@ async function prepareController(
   const jevIncludesCharacter = settings.jev.includeCharacter && !!character;
   const jevIncludesPersona = settings.jev.includeUserPersona && !!persona;
   const worldStateText = projectWorldState(worldState);
-  const includeSceneStateInDirector = settings.worldStateEnabled && settings.injectWorldStateToDirector && worldState.turn > 0;
+  const hasSpatialState = projectSpatialState(worldState) !== null;
+  const includeSceneStateInDirector = settings.worldStateEnabled && settings.injectWorldStateToDirector && (worldState.turn > 0 || hasSpatialState);
   const rejectedSwipe = generationType === "swipe" || generationType === "regenerate" ? extractRejectedSwipe(context) : null;
   const regenFeedback = generationType === "swipe" || generationType === "regenerate" ? extractRegenFeedback(context) : null;
 
@@ -949,6 +959,8 @@ async function prepareController(
     rejectedSwipe,
     regenFeedback,
     worldStateEnabled: settings.worldStateEnabled,
+    spatialTrackingEnabled: settings.spatialTrackingEnabled,
+    worldLocationMissing: settings.worldStateEnabled && !worldState.location,
   });
   controllerMessages.splice(-1, 0, ...currentUserMessages);
   const latestPlayerAction = latestPlayerChatMessage(messages as LlmMessageLike[]);
@@ -990,7 +1002,7 @@ async function prepareController(
       directorNotes: combinedJevNotes,
       rejectedSwipe,
       regenFeedback,
-      worldState: worldState.turn > 0 ? worldStateText : null,
+      worldState: worldState.turn > 0 || hasSpatialState ? worldStateText : null,
     },
   };
 }
@@ -1044,6 +1056,8 @@ function applyContextFilter(
     rejectedSwipe: base.rejectedSwipe,
     regenFeedback: base.regenFeedback,
     worldStateEnabled: settings.worldStateEnabled,
+    spatialTrackingEnabled: settings.spatialTrackingEnabled,
+    worldLocationMissing: settings.worldStateEnabled && !base.worldState.location,
   });
   controllerMessages.splice(-1, 0, ...base.currentUserMessages);
   return {
@@ -1251,6 +1265,20 @@ async function handleInterceptor(
   const settings = await loadSettings(userId);
   const chatNotes = await loadChatNotes(chatId, userId);
   const forcedByUser = chatNotes.forceNextTurn || Boolean(chatNotes.oneShotNote.trim());
+  const latestActionMsg = latestPlayerChatMessage(messages as LlmMessageLike[]);
+  const latestPlayerActionText = latestActionMsg ? serializeContent(latestActionMsg.content).trim() || null : null;
+  const lastHistoryMsg = messages.filter((m) => (m as LlmMessageLike).__isChatHistory === true || typeof (m as LlmMessageLike).sourceMessageId === "string").at(-1);
+  const lastHistoryMsgId = typeof (lastHistoryMsg as LlmMessageLike | undefined)?.sourceMessageId === "string"
+    ? ((lastHistoryMsg as LlmMessageLike).sourceMessageId as string)
+    : null;
+  if (userId && chatId && generationId && settings.worldStateEnabled && settings.spatialTrackingEnabled && settings.backgroundSpatialSync) {
+    generationSpatialContexts.set(generationCommitKey(userId, chatId, generationId), {
+      latestPlayerAction: latestPlayerActionText,
+      userName: "User",
+      characterName: "Character",
+      parentMessageId: lastHistoryMsgId,
+    });
+  }
   if (!shouldInterceptGeneration(settings, generationType).intercept) return messages;
   const hasMatchingActiveGen = Boolean(
     userId && chatId && generationId && activeGenerationIds.get(generationChatKey(userId, chatId)) === generationId,
@@ -1324,6 +1352,14 @@ async function handleInterceptor(
     );
     worldDoc = prepared.worldDoc;
     worldState = prepared.worldState;
+    if (userId && chatId && generationId && settings.worldStateEnabled && settings.spatialTrackingEnabled && settings.backgroundSpatialSync) {
+      generationSpatialContexts.set(generationCommitKey(userId, chatId, generationId), {
+        latestPlayerAction: prepared.stateContext.latestPlayerAction ?? latestPlayerActionText,
+        userName: prepared.identity.userName || "User",
+        characterName: prepared.identity.characterName || "Character",
+        parentMessageId: lastHistoryMsgId,
+      });
+    }
     turnTrace.worldStateBeforeJson = jsonText(worldState);
     worldInfoDiagnostics = prepared.worldInfoDiagnostics;
     if (jevRun.enabled) {
@@ -1454,7 +1490,7 @@ async function handleInterceptor(
         };
         if (repaired.directive) {
           directive = repaired.directive;
-          threadLabel = repaired.threadLabel;
+          threadLabel = repaired.threadLabel ?? threadLabel;
           statePatch = repaired.statePatch ?? statePatch;
           emitTurnPhase(userId, chatId, "verifying", "Rechecking repaired note…");
           const recheck = await runGatePhase("verify", {
@@ -1509,6 +1545,13 @@ async function handleInterceptor(
     // Works standalone (Director-only) when worldStateEnabled is true, or when
     // Jev verified the turn as clean. Deferred to GENERATION_ENDED so cancelled,
     // failed, or superseded generations cannot move the world.
+    const effectiveStatePatch: DirectorStatePatch | null = statePatch && !settings.spatialTrackingEnabled
+      ? (() => {
+        const { space: _dropped, ...rest } = statePatch;
+        return Object.keys(rest).length ? (rest as DirectorStatePatch) : null;
+      })()
+      : statePatch;
+
     const canCommitWorldState = Boolean(
       settings.worldStateEnabled && chatId && (!jevRun.enabled || turnTrace.verificationVerdict === "clean"),
     );
@@ -1519,7 +1562,7 @@ async function handleInterceptor(
     if (canCommitWorldState) {
       committedState = commitWorldState(worldState, verifyRecords, threadLabel, {
         gateRecords,
-        directorPatch: statePatch,
+        directorPatch: effectiveStatePatch,
         activeCharacterName: prepared.characterName,
         jevUsed: jevRun.enabled,
       });
@@ -1529,16 +1572,12 @@ async function handleInterceptor(
 
     if (canCommitWorldState || shouldUpdateNotes) {
       if (userId && chatId && generationId && activeGenerationIds.get(generationChatKey(userId, chatId)) === generationId) {
-        const lastMsg = messages.filter((m) => (m as LlmMessageLike).__isChatHistory === true || typeof (m as LlmMessageLike).sourceMessageId === "string").at(-1);
-        const parentMessageId = typeof (lastMsg as LlmMessageLike | undefined)?.sourceMessageId === "string"
-          ? ((lastMsg as LlmMessageLike).sourceMessageId as string)
-          : null;
         pendingCommits.set(generationCommitKey(userId, chatId, generationId), {
           userId,
           chatId,
           doc: canCommitWorldState ? worldDoc : null,
           nextState: committedState,
-          parentMessageId,
+          parentMessageId: lastHistoryMsgId,
           consumeOneShot: Boolean(chatNotes.oneShotNote.trim()),
           consumeForce: chatNotes.forceNextTurn,
           resetCadence: chatNotes.turnsSinceDirector > 0,
@@ -1560,7 +1599,15 @@ async function handleInterceptor(
     );
     turnTrace.finalDirective = directive;
     turnTrace.directiveDisposition = "injected";
-    const injected: LlmMessageDTO = { role: settings.injectionRole, content: buildInjectedDirective(directive) };
+    const spatialSnapshot = committedState ?? (
+      settings.worldStateEnabled && settings.spatialTrackingEnabled && effectiveStatePatch?.space
+        ? applyWorldStatePatch(worldState, { spatialPatch: effectiveStatePatch.space }, worldState.turn)
+        : worldState
+    );
+    const spatialBlock = settings.worldStateEnabled && settings.spatialTrackingEnabled && settings.injectSpatialInDirectorBlock
+      ? projectSpatialState(spatialSnapshot)
+      : null;
+    const injected: LlmMessageDTO = { role: settings.injectionRole, content: buildInjectedDirective(directive, spatialBlock) };
     const { messages: nextMessages, insertedIndex } = insertInjectedDirective(messages, injected, settings);
     await recordTurnRun(makeRunBase("success", startedAt, {
       channel: "director", generationType, directorDurationMs: first.durationMs,
@@ -1833,6 +1880,94 @@ permissionsApi()?.onChanged?.(({ permission, granted }: { permission: string; gr
  * `GENERATION_ENDED` carries an `error` field when the generation failed, so a
  * failed turn is dropped rather than advancing the world.
  */
+/**
+ * Optional asynchronous post-reply physical-space reconciliation.
+ * Runs after `GENERATION_ENDED` so it adds zero latency to replies, respects
+ * all manual locks, and discards itself if a newer generation starts first.
+ */
+async function runBackgroundSpatialSync(options: {
+  userId: string;
+  chatId: string;
+  generationId: string;
+  messageId: string | null;
+  swipeId: number;
+  assistantReply: string;
+  spatialContext: PendingSpatialContext | null;
+}): Promise<void> {
+  const { userId, chatId, generationId, messageId, swipeId, assistantReply, spatialContext } = options;
+  if (!permissionHas("generation")) return;
+  const settings = await loadSettings(userId);
+  if (!settings.worldStateEnabled || !settings.spatialTrackingEnabled || !settings.backgroundSpatialSync) return;
+
+  const connection = await getConnection(settings.connectionId, userId);
+  const target = resolveControllerTarget(settings, connection);
+  if (!target.ok) return;
+
+  const lockKey = directorBusyKey(userId, chatId);
+  if (!spatialSyncBusy.acquire(lockKey)) return;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), BACKGROUND_SPATIAL_SYNC_TIMEOUT_MS);
+  try {
+    const beforeDoc = await loadWorldStateDocument(storageApi(), chatId, userId, true);
+    const messages = buildBackgroundSpatialSyncMessages({
+      previousSpatialSummary: projectSpatialState(beforeDoc.state),
+      location: beforeDoc.state.location,
+      latestPlayerAction: spatialContext?.latestPlayerAction ?? null,
+      assistantReply,
+      userName: spatialContext?.userName || "User",
+      characterName: spatialContext?.characterName || "Character",
+    });
+    const response = await (spindle.generate.raw as unknown as (input: unknown) => Promise<any>)({
+      provider: target.provider,
+      model: target.model,
+      connection_id: target.connectionId,
+      userId,
+      messages,
+      parameters: { temperature: 0.1 },
+      reasoning: { source: "off" },
+      signal: controller.signal,
+    });
+
+    // If a newer generation has already started for this chat, do not overwrite it.
+    const activeGen = activeGenerationIds.get(generationChatKey(userId, chatId));
+    if (activeGen && activeGen !== generationId) return;
+
+    const spatialPatch = parseSpatialPatchFromResponse(response);
+    if (!spatialPatch) return;
+
+    const latestDoc = await loadWorldStateDocument(storageApi(), chatId, userId, true);
+    const nextSpace = applySpatialPatch(
+      latestDoc.state.space,
+      spatialPatch,
+      latestDoc.state.turn,
+      Boolean(latestDoc.state.lockedFields.space),
+    );
+    const nextState: WorldState = { ...latestDoc.state, space: nextSpace, updatedAt: Date.now() };
+    const updatedDoc = messageId
+      ? recordWorldStateCheckpoint(latestDoc, {
+        messageId,
+        swipeId,
+        parentMessageId: spatialContext?.parentMessageId ?? null,
+        state: nextState,
+        committedAt: Date.now(),
+      })
+      : { ...latestDoc, state: nextState };
+    await saveWorldStateDocument(storageApi(), chatId, updatedDoc, userId);
+    send({
+      type: "world_state_updated",
+      chatId,
+      worldState: updatedDoc.state,
+      checkpointCount: updatedDoc.checkpoints.length,
+    }, userId);
+  } catch (error) {
+    spindle.log.warn(`LumiWorld background spatial sync skipped: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    clearTimeout(timer);
+    spatialSyncBusy.release(lockKey);
+  }
+}
+
 (spindle as any).on?.("GENERATION_ENDED", (payload: unknown, eventUserId?: string) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
@@ -1842,11 +1977,14 @@ permissionsApi()?.onChanged?.(({ permission, granted }: { permission: string; gr
   const commitKey = generationCommitKey(eventUserId, chatId, generationId);
   const pending = pendingCommits.get(commitKey);
   pendingCommits.delete(commitKey);
+  const spatialContext = generationSpatialContexts.get(commitKey) ?? null;
+  generationSpatialContexts.delete(commitKey);
   const runId = generationRunIds.get(commitKey);
   generationRunIds.delete(commitKey);
 
   const event = payload as { error?: unknown; content?: unknown; messageId?: unknown; swipeId?: unknown; swipe_id?: unknown };
   const failed = !!event.error;
+  const replyText = typeof event.content === "string" ? event.content : null;
   const messageId = typeof event.messageId === "string" && event.messageId.trim() ? event.messageId.trim() : null;
   const swipeId = Number.isFinite(Number(event.swipeId ?? event.swipe_id))
     ? Math.max(0, Math.floor(Number(event.swipeId ?? event.swipe_id)))
@@ -1855,12 +1993,32 @@ permissionsApi()?.onChanged?.(({ permission, granted }: { permission: string; gr
   const patch: Partial<TurnTrace> = {
     generationOutcome: failed ? "failed" : "completed",
     generationError: failed ? String(event.error) : null,
-    finalReply: typeof event.content === "string" ? event.content : null,
+    finalReply: replyText,
     messageId,
     worldStateOutcome: hasWorldCommit ? (failed ? "discarded" : "saved") : "not_used",
   };
-  if (failed || !pending) {
+  if (failed) {
     if (runId) void patchRunTrace(eventUserId, runId, patch);
+    return;
+  }
+
+  const triggerBackgroundSync = () => {
+    if (replyText && replyText.trim()) {
+      void runBackgroundSpatialSync({
+        userId: eventUserId,
+        chatId,
+        generationId,
+        messageId,
+        swipeId,
+        assistantReply: replyText,
+        spatialContext,
+      });
+    }
+  };
+
+  if (!pending) {
+    if (runId) void patchRunTrace(eventUserId, runId, patch);
+    triggerBackgroundSync();
     return;
   }
 
@@ -1901,7 +2059,10 @@ permissionsApi()?.onChanged?.(({ permission, granted }: { permission: string; gr
   }
 
   void Promise.all(tasks)
-    .then(() => { if (runId) return patchRunTrace(eventUserId, runId, patch); })
+    .then(() => {
+      if (runId) return patchRunTrace(eventUserId, runId, patch);
+    })
+    .then(() => triggerBackgroundSync())
     .catch((error: unknown) => {
       spindle.log.warn(`LumiWorld could not commit post-generation state: ${error instanceof Error ? error.message : String(error)}`);
       if (runId) void patchRunTrace(eventUserId, runId, { ...patch, worldStateOutcome: hasWorldCommit ? "save_failed" : "not_used" });
@@ -1919,6 +2080,7 @@ permissionsApi()?.onChanged?.(({ permission, granted }: { permission: string; gr
   const pending = pendingCommits.get(commitKey);
   const hadPendingState = Boolean(pending?.nextState);
   pendingCommits.delete(commitKey);
+  generationSpatialContexts.delete(commitKey);
   const runId = generationRunIds.get(commitKey);
   generationRunIds.delete(commitKey);
   if (runId) void patchRunTrace(eventUserId, runId, {

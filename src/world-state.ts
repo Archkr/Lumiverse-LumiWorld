@@ -7,7 +7,7 @@
  * swipes, message deletions, and chat forks.
  */
 
-import { DEFAULT_JEV_SETTINGS, type DirectorStatePatch, type JevGateRecord } from "./shared";
+import { DEFAULT_JEV_SETTINGS, type DirectorStatePatch, type JevGateRecord, type SpatialPatch } from "./shared";
 
 export interface SceneHook {
   id: string;
@@ -38,7 +38,32 @@ export interface SceneRelationship {
   updatedTurn: number;
 }
 
-export type WorldStateLockKey = "location" | "danger" | "tension" | "characters" | "clockMinutes";
+export interface SpatialActor {
+  id: string;
+  name: string;
+  zone: string;
+  posture: string;
+  orientation: string;
+  holding: string;
+  locked?: boolean;
+  updatedTurn: number;
+}
+
+export interface SpatialObject {
+  id: string;
+  name: string;
+  zone: string;
+  state: string;
+}
+
+export interface PhysicalSpaceState {
+  layoutNotes: string;
+  zones: string[];
+  actors: SpatialActor[];
+  objects: SpatialObject[];
+}
+
+export type WorldStateLockKey = "location" | "danger" | "tension" | "characters" | "clockMinutes" | "space";
 export type WorldStateLocks = Partial<Record<WorldStateLockKey, boolean>>;
 
 export interface WorldState {
@@ -55,6 +80,8 @@ export interface WorldState {
   threads: SceneThread[];
   offscreenPressures: ScenePressure[];
   relationships: SceneRelationship[];
+  /** Physical room layout, zones, character positions/postures, and prop locations. */
+  space: PhysicalSpaceState;
   /** In-world minutes elapsed. */
   clockMinutes: number;
   lockedFields: WorldStateLocks;
@@ -94,6 +121,14 @@ export interface WorldStateManualEdit {
   removePressure?: string;
   setRelationship?: { character: string; stance: number; delta?: number };
   removeRelationship?: string;
+  setLayoutNotes?: string | null;
+  addZone?: string;
+  removeZone?: string;
+  upsertActor?: { id?: string; name: string; zone?: string; posture?: string; orientation?: string; holding?: string };
+  removeActor?: string;
+  toggleActorLock?: { id: string; locked: boolean };
+  upsertObject?: { id?: string; name: string; zone?: string; state?: string };
+  removeObject?: string;
   toggleLock?: { field: WorldStateLockKey; locked: boolean };
 }
 
@@ -103,9 +138,21 @@ const MAX_THREADS = 12;
 const MAX_PRESSURES = 8;
 const MAX_CHARACTERS = 16;
 const MAX_RELATIONSHIPS = 16;
+const MAX_ZONES = 10;
+const MAX_SPATIAL_ACTORS = 16;
+const MAX_SPATIAL_OBJECTS = 12;
 const MAX_CHECKPOINTS = 40;
 const MAX_LABEL_CHARS = 160;
-const LOCK_KEYS: readonly WorldStateLockKey[] = ["location", "danger", "tension", "characters", "clockMinutes"];
+const LOCK_KEYS: readonly WorldStateLockKey[] = ["location", "danger", "tension", "characters", "clockMinutes", "space"];
+
+export function defaultPhysicalSpace(): PhysicalSpaceState {
+  return {
+    layoutNotes: "",
+    zones: [],
+    actors: [],
+    objects: [],
+  };
+}
 
 export function defaultWorldState(): WorldState {
   return {
@@ -119,6 +166,7 @@ export function defaultWorldState(): WorldState {
     threads: [],
     offscreenPressures: [],
     relationships: [],
+    space: defaultPhysicalSpace(),
     clockMinutes: 0,
     lockedFields: {},
     updatedAt: 0,
@@ -265,6 +313,64 @@ function normalizeLocks(value: unknown): WorldStateLocks {
   return locks;
 }
 
+function normalizeSpatialActors(value: unknown): SpatialActor[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: SpatialActor[] = [];
+  for (const item of value) {
+    const obj = asRecord(item);
+    const name = cleanLabel(obj.name).slice(0, 80);
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    out.push({
+      id: cleanLabel(obj.id) || slugId("actor", name),
+      name,
+      zone: cleanLabel(obj.zone).slice(0, 80),
+      posture: cleanLabel(obj.posture).slice(0, 140),
+      orientation: cleanLabel(obj.orientation).slice(0, 140),
+      holding: cleanLabel(obj.holding).slice(0, 120),
+      ...(obj.locked === true ? { locked: true } : {}),
+      updatedTurn: Number.isFinite(Number(obj.updatedTurn)) ? Number(obj.updatedTurn) : 0,
+    });
+    if (out.length >= MAX_SPATIAL_ACTORS) break;
+  }
+  return out;
+}
+
+function normalizeSpatialObjects(value: unknown): SpatialObject[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: SpatialObject[] = [];
+  for (const item of value) {
+    const obj = asRecord(item);
+    const name = cleanLabel(obj.name).slice(0, 80);
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    out.push({
+      id: cleanLabel(obj.id) || slugId("obj", name),
+      name,
+      zone: cleanLabel(obj.zone).slice(0, 80),
+      state: cleanLabel(obj.state).slice(0, 120),
+    });
+    if (out.length >= MAX_SPATIAL_OBJECTS) break;
+  }
+  return out;
+}
+
+export function normalizePhysicalSpace(value: unknown): PhysicalSpaceState {
+  const obj = asRecord(value);
+  if (Object.keys(obj).length === 0) return defaultPhysicalSpace();
+  const layoutNotes = typeof obj.layoutNotes === "string"
+    ? obj.layoutNotes.replace(/\s+/g, " ").trim().slice(0, 280)
+    : "";
+  return {
+    layoutNotes,
+    zones: normalizeStringList(obj.zones, MAX_ZONES).map((z) => z.slice(0, 80)),
+    actors: normalizeSpatialActors(obj.actors),
+    objects: normalizeSpatialObjects(obj.objects),
+  };
+}
+
 /** Never throws: an unreadable or corrupt file degrades to the default state. */
 export function normalizeWorldState(value: unknown): WorldState {
   const obj = asRecord(value);
@@ -285,6 +391,7 @@ export function normalizeWorldState(value: unknown): WorldState {
     threads: normalizeThreads(obj.threads),
     offscreenPressures: normalizePressures(obj.offscreenPressures),
     relationships: normalizeRelationships(obj.relationships),
+    space: normalizePhysicalSpace(obj.space),
     clockMinutes: Number.isFinite(Number(obj.clockMinutes)) ? Math.max(0, Math.floor(Number(obj.clockMinutes))) : 0,
     lockedFields: normalizeLocks(obj.lockedFields),
     updatedAt: Number.isFinite(Number(obj.updatedAt)) ? Number(obj.updatedAt) : 0,
@@ -351,10 +458,124 @@ export interface WorldStatePatch {
   pressure?: { label: string; status: ScenePressure["status"] };
   relationship?: { character: string; stance: number };
   clockAdvanceMinutes?: number;
+  spatialPatch?: SpatialPatch;
+}
+
+function ensureZone(zones: string[], zone: string): string[] {
+  const cleaned = cleanLabel(zone).slice(0, 80);
+  if (!cleaned) return zones;
+  if (zones.some((existing) => existing.toLowerCase() === cleaned.toLowerCase())) return zones;
+  return [...zones, cleaned].slice(0, MAX_ZONES);
+}
+
+/** Merges an automatic SpatialPatch while respecting room-space and per-actor locks. */
+export function applySpatialPatch(
+  space: PhysicalSpaceState,
+  patch: SpatialPatch,
+  turn: number,
+  spaceLocked = false,
+): PhysicalSpaceState {
+  let layoutNotes = space.layoutNotes;
+  let zones = [...space.zones];
+  let actors = space.actors.map((actor) => ({ ...actor }));
+  let objects = space.objects.map((object) => ({ ...object }));
+
+  if (!spaceLocked) {
+    if (patch.layoutNotes === null) layoutNotes = "";
+    else if (typeof patch.layoutNotes === "string" && patch.layoutNotes.trim()) {
+      layoutNotes = patch.layoutNotes.replace(/\s+/g, " ").trim().slice(0, 280);
+    }
+    if (patch.zonesReplace?.length) {
+      zones = normalizeStringList(patch.zonesReplace, MAX_ZONES).map((z) => z.slice(0, 80));
+    }
+    if (patch.zonesAdd?.length) {
+      zones = normalizeStringList([...zones, ...patch.zonesAdd], MAX_ZONES).map((z) => z.slice(0, 80));
+    }
+    if (patch.zonesRemove?.length) {
+      const removed = new Set(patch.zonesRemove.map((z) => cleanLabel(z).toLowerCase()).filter(Boolean));
+      zones = zones.filter((z) => !removed.has(z.toLowerCase()));
+    }
+  }
+
+  if (patch.actorsRemove?.length) {
+    const removed = new Set(patch.actorsRemove.map((name) => cleanLabel(name).toLowerCase()).filter(Boolean));
+    actors = actors.filter((actor) => actor.locked === true || !removed.has(actor.name.toLowerCase()));
+  }
+
+  if (patch.actorsUpsert?.length) {
+    for (const incoming of patch.actorsUpsert) {
+      const name = cleanLabel(incoming.name).slice(0, 80);
+      if (!name) continue;
+      const idx = actors.findIndex((actor) => actor.name.toLowerCase() === name.toLowerCase());
+      if (idx !== -1) {
+        const existing = actors[idx]!;
+        if (existing.locked === true) continue;
+        const nextZone = incoming.zone !== undefined ? cleanLabel(incoming.zone).slice(0, 80) : existing.zone;
+        actors[idx] = {
+          ...existing,
+          zone: nextZone,
+          posture: incoming.posture !== undefined ? cleanLabel(incoming.posture).slice(0, 140) : existing.posture,
+          orientation: incoming.orientation !== undefined ? cleanLabel(incoming.orientation).slice(0, 140) : existing.orientation,
+          holding: incoming.holding !== undefined ? cleanLabel(incoming.holding).slice(0, 120) : existing.holding,
+          updatedTurn: turn,
+        };
+        if (!spaceLocked && nextZone) zones = ensureZone(zones, nextZone);
+      } else {
+        const nextZone = cleanLabel(incoming.zone).slice(0, 80);
+        actors.push({
+          id: slugId("actor", name),
+          name,
+          zone: nextZone,
+          posture: cleanLabel(incoming.posture).slice(0, 140),
+          orientation: cleanLabel(incoming.orientation).slice(0, 140),
+          holding: cleanLabel(incoming.holding).slice(0, 120),
+          updatedTurn: turn,
+        });
+        if (!spaceLocked && nextZone) zones = ensureZone(zones, nextZone);
+      }
+    }
+    actors = actors.slice(-MAX_SPATIAL_ACTORS);
+  }
+
+  if (patch.objectsRemove?.length) {
+    const removed = new Set(patch.objectsRemove.map((name) => cleanLabel(name).toLowerCase()).filter(Boolean));
+    objects = objects.filter((object) => !removed.has(object.name.toLowerCase()));
+  }
+
+  if (patch.objectsUpsert?.length) {
+    for (const incoming of patch.objectsUpsert) {
+      const name = cleanLabel(incoming.name).slice(0, 80);
+      if (!name) continue;
+      const idx = objects.findIndex((object) => object.name.toLowerCase() === name.toLowerCase());
+      if (idx !== -1) {
+        const existing = objects[idx]!;
+        const nextZone = incoming.zone !== undefined ? cleanLabel(incoming.zone).slice(0, 80) : existing.zone;
+        objects[idx] = {
+          ...existing,
+          zone: nextZone,
+          state: incoming.state !== undefined ? cleanLabel(incoming.state).slice(0, 120) : existing.state,
+        };
+        if (!spaceLocked && nextZone) zones = ensureZone(zones, nextZone);
+      } else {
+        const nextZone = cleanLabel(incoming.zone).slice(0, 80);
+        objects.push({
+          id: slugId("obj", name),
+          name,
+          zone: nextZone,
+          state: cleanLabel(incoming.state).slice(0, 120),
+        });
+        if (!spaceLocked && nextZone) zones = ensureZone(zones, nextZone);
+      }
+    }
+    objects = objects.slice(-MAX_SPATIAL_OBJECTS);
+  }
+
+  return { layoutNotes, zones, actors, objects };
 }
 
 export function applyWorldStatePatch(state: WorldState, patch: WorldStatePatch, turn: number): WorldState {
   const locks = state.lockedFields ?? {};
+  const baseSpace = state.space ?? defaultPhysicalSpace();
   const next: WorldState = {
     ...state,
     characters: [...state.characters],
@@ -362,6 +583,12 @@ export function applyWorldStatePatch(state: WorldState, patch: WorldStatePatch, 
     threads: [...state.threads],
     offscreenPressures: [...state.offscreenPressures],
     relationships: [...state.relationships],
+    space: {
+      layoutNotes: baseSpace.layoutNotes,
+      zones: [...baseSpace.zones],
+      actors: baseSpace.actors.map((actor) => ({ ...actor })),
+      objects: baseSpace.objects.map((object) => ({ ...object })),
+    },
     lockedFields: { ...locks },
     turn,
     updatedAt: Date.now(),
@@ -444,11 +671,15 @@ export function applyWorldStatePatch(state: WorldState, patch: WorldStatePatch, 
       next.relationships = list.slice(-MAX_RELATIONSHIPS);
     }
   }
+  if (patch.spatialPatch) {
+    next.space = applySpatialPatch(next.space, patch.spatialPatch, turn, Boolean(locks.space));
+  }
   return next;
 }
 
 /** Applies a direct user edit from the World tab (bypasses automatic locks). */
 export function applyManualWorldStateEdit(state: WorldState, edit: WorldStateManualEdit): WorldState {
+  const baseSpace = state.space ?? defaultPhysicalSpace();
   const next: WorldState = {
     ...state,
     characters: [...state.characters],
@@ -456,6 +687,12 @@ export function applyManualWorldStateEdit(state: WorldState, edit: WorldStateMan
     threads: [...state.threads],
     offscreenPressures: [...state.offscreenPressures],
     relationships: [...state.relationships],
+    space: {
+      layoutNotes: baseSpace.layoutNotes,
+      zones: [...baseSpace.zones],
+      actors: baseSpace.actors.map((actor) => ({ ...actor })),
+      objects: baseSpace.objects.map((object) => ({ ...object })),
+    },
     lockedFields: { ...state.lockedFields },
     updatedAt: Date.now(),
   };
@@ -561,6 +798,82 @@ export function applyManualWorldStateEdit(state: WorldState, edit: WorldStateMan
     const target = cleanLabel(edit.removeRelationship).toLowerCase();
     next.relationships = next.relationships.filter((item) => item.character.toLowerCase() !== target);
   }
+  if (edit.setLayoutNotes !== undefined) {
+    next.space.layoutNotes = typeof edit.setLayoutNotes === "string"
+      ? edit.setLayoutNotes.replace(/\s+/g, " ").trim().slice(0, 280)
+      : "";
+  }
+  if (edit.addZone) {
+    next.space.zones = ensureZone(next.space.zones, edit.addZone);
+  }
+  if (edit.removeZone) {
+    const target = cleanLabel(edit.removeZone).toLowerCase();
+    next.space.zones = next.space.zones.filter((zone) => zone.toLowerCase() !== target);
+    next.space.actors = next.space.actors.map((actor) =>
+      actor.zone.toLowerCase() === target ? { ...actor, zone: "" } : actor,
+    );
+    next.space.objects = next.space.objects.map((object) =>
+      object.zone.toLowerCase() === target ? { ...object, zone: "" } : object,
+    );
+  }
+  if (edit.upsertActor) {
+    const name = cleanLabel(edit.upsertActor.name).slice(0, 80);
+    if (name) {
+      const idx = next.space.actors.findIndex((actor) =>
+        (edit.upsertActor!.id && actor.id === edit.upsertActor!.id) || actor.name.toLowerCase() === name.toLowerCase(),
+      );
+      const existing = idx === -1 ? null : next.space.actors[idx]!;
+      const zone = edit.upsertActor.zone !== undefined ? cleanLabel(edit.upsertActor.zone).slice(0, 80) : (existing?.zone ?? "");
+      const updated: SpatialActor = {
+        id: existing?.id ?? slugId("actor", name),
+        name,
+        zone,
+        posture: edit.upsertActor.posture !== undefined ? cleanLabel(edit.upsertActor.posture).slice(0, 140) : (existing?.posture ?? ""),
+        orientation: edit.upsertActor.orientation !== undefined ? cleanLabel(edit.upsertActor.orientation).slice(0, 140) : (existing?.orientation ?? ""),
+        holding: edit.upsertActor.holding !== undefined ? cleanLabel(edit.upsertActor.holding).slice(0, 120) : (existing?.holding ?? ""),
+        ...(existing?.locked ? { locked: true } : {}),
+        updatedTurn: next.turn,
+      };
+      if (idx === -1) next.space.actors = [...next.space.actors, updated].slice(-MAX_SPATIAL_ACTORS);
+      else next.space.actors[idx] = updated;
+      if (zone) next.space.zones = ensureZone(next.space.zones, zone);
+    }
+  }
+  if (edit.removeActor) {
+    const target = cleanLabel(edit.removeActor).toLowerCase();
+    next.space.actors = next.space.actors.filter((actor) => actor.id.toLowerCase() !== target && actor.name.toLowerCase() !== target);
+  }
+  if (edit.toggleActorLock) {
+    next.space.actors = next.space.actors.map((actor) => {
+      if (actor.id !== edit.toggleActorLock!.id) return actor;
+      if (edit.toggleActorLock!.locked) return { ...actor, locked: true };
+      const { locked: _removed, ...rest } = actor;
+      return rest;
+    });
+  }
+  if (edit.upsertObject) {
+    const name = cleanLabel(edit.upsertObject.name).slice(0, 80);
+    if (name) {
+      const idx = next.space.objects.findIndex((object) =>
+        (edit.upsertObject!.id && object.id === edit.upsertObject!.id) || object.name.toLowerCase() === name.toLowerCase(),
+      );
+      const existing = idx === -1 ? null : next.space.objects[idx]!;
+      const zone = edit.upsertObject.zone !== undefined ? cleanLabel(edit.upsertObject.zone).slice(0, 80) : (existing?.zone ?? "");
+      const updated: SpatialObject = {
+        id: existing?.id ?? slugId("obj", name),
+        name,
+        zone,
+        state: edit.upsertObject.state !== undefined ? cleanLabel(edit.upsertObject.state).slice(0, 120) : (existing?.state ?? ""),
+      };
+      if (idx === -1) next.space.objects = [...next.space.objects, updated].slice(-MAX_SPATIAL_OBJECTS);
+      else next.space.objects[idx] = updated;
+      if (zone) next.space.zones = ensureZone(next.space.zones, zone);
+    }
+  }
+  if (edit.removeObject) {
+    const target = cleanLabel(edit.removeObject).toLowerCase();
+    next.space.objects = next.space.objects.filter((object) => object.id.toLowerCase() !== target && object.name.toLowerCase() !== target);
+  }
   if (edit.toggleLock && LOCK_KEYS.includes(edit.toggleLock.field)) {
     if (edit.toggleLock.locked) next.lockedFields[edit.toggleLock.field] = true;
     else delete next.lockedFields[edit.toggleLock.field];
@@ -636,52 +949,59 @@ export function commitWorldState(
   const npcEntryChoice = readChoice(allRecords, "npc_entry_exit");
   const lifecycle = readChoice(allRecords, "thread_lifecycle");
 
-  const allowStateUpdate = !jevUsed
-    ? Boolean(directorPatch || validateThreadLabel(threadLabel))
+  const sceneTrackingExplicitlyNo = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === false);
+  const sceneTrackingExplicitlyYes = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === true);
+
+  const allowJevStateMutations = !jevUsed
+    ? false
     : sceneChanged
-      ? sceneChanged.value === true && !sceneChanged.usedFallback
-      : Boolean(
-        tensionScore !== null ||
-        relationshipScore !== null ||
-        clockChoice ||
-        npcEntryChoice ||
-        lifecycle ||
-        directorPatch,
-      );
+      ? sceneTrackingExplicitlyYes
+      : Boolean(tensionScore !== null || relationshipScore !== null || clockChoice || npcEntryChoice || lifecycle);
+
+  // Explicit structured patches from the Director apply unless Jev's
+  // scene_state_tracking confidently ruled out any scene change. Spatial
+  // patches always reconcile physical movements from the latest exchange.
+  const allowDirectorPatch = Boolean(directorPatch && !sceneTrackingExplicitlyNo);
+  const allowSpatialOnly = Boolean(directorPatch?.space && sceneTrackingExplicitlyNo);
 
   // When claim_extraction is enabled and confidently returns false ("purely
   // atmospheric, commits nothing"), withhold speculative concrete mutations.
   const allowConcreteClaims = claimExtracted !== false;
 
-  if (allowStateUpdate) {
-    if (directorPatch && allowConcreteClaims) {
-      if (directorPatch.location !== undefined) patch.location = directorPatch.location;
-      if (directorPatch.dangerDelta) patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
-      if (directorPatch.charactersAdd?.length) patch.charactersAdd = directorPatch.charactersAdd;
-      if (directorPatch.charactersRemove?.length) patch.charactersRemove = directorPatch.charactersRemove;
-      if (directorPatch.hookAdd) patch.hook = { label: directorPatch.hookAdd, stale: false };
-      if (directorPatch.hookResolve) patch.hookResolve = directorPatch.hookResolve;
-      if (directorPatch.pressureAdd) patch.pressure = { label: directorPatch.pressureAdd, status: "active" };
-      if (directorPatch.pressureResolve) patch.pressure = { label: directorPatch.pressureResolve, status: "resolved" };
-      if (directorPatch.clockAdvanceMinutes) patch.clockAdvanceMinutes = directorPatch.clockAdvanceMinutes;
-      if (directorPatch.relationshipDelta) {
-        patch.relationship = {
-          character: directorPatch.relationshipDelta.character,
-          stance: directorPatch.relationshipDelta.delta,
-        };
-      }
+  if (allowDirectorPatch && directorPatch && allowConcreteClaims) {
+    if (directorPatch.location !== undefined) patch.location = directorPatch.location;
+    if (directorPatch.dangerDelta) patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
+    if (directorPatch.charactersAdd?.length) patch.charactersAdd = directorPatch.charactersAdd;
+    if (directorPatch.charactersRemove?.length) patch.charactersRemove = directorPatch.charactersRemove;
+    if (directorPatch.hookAdd) patch.hook = { label: directorPatch.hookAdd, stale: false };
+    if (directorPatch.hookResolve) patch.hookResolve = directorPatch.hookResolve;
+    if (directorPatch.pressureAdd) patch.pressure = { label: directorPatch.pressureAdd, status: "active" };
+    if (directorPatch.pressureResolve) patch.pressure = { label: directorPatch.pressureResolve, status: "resolved" };
+    if (directorPatch.clockAdvanceMinutes) patch.clockAdvanceMinutes = directorPatch.clockAdvanceMinutes;
+    if (directorPatch.relationshipDelta) {
+      patch.relationship = {
+        character: directorPatch.relationshipDelta.character,
+        stance: directorPatch.relationshipDelta.delta,
+      };
     }
+    if (directorPatch.space) {
+      patch.spatialPatch = directorPatch.space;
+    }
+  } else if (allowSpatialOnly && directorPatch?.space && allowConcreteClaims) {
+    patch.spatialPatch = directorPatch.space;
+  }
 
+  if (allowJevStateMutations || allowDirectorPatch) {
     // Apply tension as a true additive delta (Jev 0..4 score centered at 2, or Director delta).
-    if (tensionScore !== null) {
+    if (allowJevStateMutations && tensionScore !== null) {
       const delta = Math.round(tensionScore - 2);
       if (delta !== 0) patch.tension = clampLevel(state.tension + delta, state.tension);
-    } else if (directorPatch?.tensionDelta) {
+    } else if (allowDirectorPatch && directorPatch?.tensionDelta) {
       patch.tension = clampLevel(state.tension + directorPatch.tensionDelta, state.tension);
     }
 
     // Apply Jev relationship delta to a named NPC when known (Director patch or active character).
-    if (relationshipScore !== null && !patch.relationship) {
+    if (allowJevStateMutations && relationshipScore !== null && !patch.relationship) {
       const delta = Math.round(relationshipScore - 2);
       if (delta !== 0) {
         const target = cleanLabel(extras.activeCharacterName) || "scene";
@@ -690,22 +1010,25 @@ export function commitWorldState(
     }
 
     // Apply pre-Director `time_clock` when Director did not specify an exact minute advance.
-    if (clockChoice && !patch.clockAdvanceMinutes) {
+    if (allowJevStateMutations && clockChoice && !patch.clockAdvanceMinutes) {
       const minutes = CLOCK_MINUTES[clockChoice] ?? 0;
       if (minutes > 0) patch.clockAdvanceMinutes = minutes;
     }
 
     // Apply pre-Director `npc_entry_exit` hook only if concrete claims are permitted and no hook was already set.
-    if (allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
+    if (allowJevStateMutations && allowConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
       patch.hook = { label: "A new character has entered the scene", stale: false };
     }
+  }
 
-    const label = validateThreadLabel(threadLabel);
-    if (label && allowConcreteClaims) {
-      const status = lifecycle ? THREAD_STATUS[lifecycle] : (!jevUsed ? "open" : undefined);
-      if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
-        patch.thread = { label, status };
-      }
+  const label = validateThreadLabel(threadLabel);
+  if (label && allowConcreteClaims && !sceneTrackingExplicitlyNo) {
+    // When `thread_lifecycle` is enabled and answered, follow its exact status;
+    // otherwise (including default Jev Core where `thread_lifecycle` is off),
+    // treat a valid Director `thread_label` as an open thread.
+    const status = lifecycle ? THREAD_STATUS[lifecycle] : (allowJevStateMutations || allowDirectorPatch || !jevUsed ? "open" : undefined);
+    if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
+      patch.thread = { label, status };
     }
   }
 
@@ -851,6 +1174,72 @@ export function formatClockMinutes(minutes: number): string {
   return parts.join(" ");
 }
 
+function formatSpatialActorSummary(actor: SpatialActor): string {
+  const details = [
+    actor.posture || null,
+    actor.orientation || null,
+    actor.holding ? `holding ${actor.holding}` : null,
+  ].filter(Boolean);
+  return details.length ? `${actor.name} (${details.join("; ")})` : actor.name;
+}
+
+/**
+ * Renders a compact, zone-grouped physical blocking summary for main-model
+ * prompt continuity and Director/Jev awareness. Returns null if no spatial
+ * layout, zones, actors, or props are tracked yet.
+ */
+export function projectSpatialState(state: WorldState, includeSetting = true): string | null {
+  const space = state.space ?? defaultPhysicalSpace();
+  const hasContent = Boolean(
+    space.layoutNotes || space.zones.length || space.actors.length || space.objects.length,
+  );
+  if (!hasContent) return null;
+
+  const lines: string[] = [];
+  if (includeSetting && state.location) lines.push(`Setting: ${state.location}`);
+  if (space.layoutNotes) lines.push(`Layout: ${space.layoutNotes}`);
+
+  const orderedZones: string[] = [...space.zones];
+  const seenZones = new Set(orderedZones.map((z) => z.toLowerCase()));
+  for (const actor of space.actors) {
+    if (actor.zone && !seenZones.has(actor.zone.toLowerCase())) {
+      orderedZones.push(actor.zone);
+      seenZones.add(actor.zone.toLowerCase());
+    }
+  }
+  for (const object of space.objects) {
+    if (object.zone && !seenZones.has(object.zone.toLowerCase())) {
+      orderedZones.push(object.zone);
+      seenZones.add(object.zone.toLowerCase());
+    }
+  }
+
+  for (const zone of orderedZones) {
+    const key = zone.toLowerCase();
+    const actorsInZone = space.actors.filter((actor) => actor.zone.toLowerCase() === key);
+    const objectsInZone = space.objects.filter((object) => object.zone.toLowerCase() === key);
+    const segments: string[] = [];
+    if (actorsInZone.length) segments.push(actorsInZone.map(formatSpatialActorSummary).join(", "));
+    if (objectsInZone.length) {
+      segments.push(`Props: ${objectsInZone.map((o) => (o.state ? `${o.name} (${o.state})` : o.name)).join(", ")}`);
+    }
+    lines.push(segments.length ? `- ${zone}: ${segments.join(" · ")}` : `- ${zone}: (empty)`);
+  }
+
+  const unassignedActors = space.actors.filter((actor) => !actor.zone);
+  const unassignedObjects = space.objects.filter((object) => !object.zone);
+  if (unassignedActors.length || unassignedObjects.length) {
+    const segments: string[] = [];
+    if (unassignedActors.length) segments.push(unassignedActors.map(formatSpatialActorSummary).join(", "));
+    if (unassignedObjects.length) {
+      segments.push(`Props: ${unassignedObjects.map((o) => (o.state ? `${o.name} (${o.state})` : o.name)).join(", ")}`);
+    }
+    lines.push(`- Unassigned: ${segments.join(" · ")}`);
+  }
+
+  return lines.join("\n");
+}
+
 /**
  * Projects the persisted state into the compact string embedded in the Jev
  * `scene_state` field and the Director's labeled Scene State block.
@@ -877,6 +1266,8 @@ export function projectWorldState(state: WorldState): string {
       lines.push(`Relationship shifts: ${notable.map((relationship) => `${relationship.character} ${relationship.stance > 0 ? "+" : ""}${relationship.stance}`).join(", ")}`);
     }
   }
+  const spatial = projectSpatialState(state, false);
+  if (spatial) lines.push(`Physical space:\n${spatial}`);
   return lines.join("\n");
 }
 

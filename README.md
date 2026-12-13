@@ -51,7 +51,7 @@ Prompt previews, including LumiCache’s automatic health checks, skip the Direc
 |---|---|
 | **Direction before each reply** | Prepares a fresh note about what should change, how NPCs should respond, and what should remain unresolved. |
 | **Cache-friendly placement** | Defaults to inserting the Director note right before the latest user message (or at custom chat depth / top), keeping prefix KV caches warm. |
-| **Editable World State ledger** | Tracks per-chat location, tension, danger, clock, present cast, threads, hooks, offscreen pressures, and relationships — editable & lockable in the **World** tab, and synced across swipes, deletions, and chat forks. |
+| **Editable World State ledger** | Tracks per-chat location, tension, danger, clock, present cast, story threads, open hooks, offscreen pressures, relationships, and **Physical Space & Character Postures** (with a visual zone map) — editable & lockable in the **World** tab, and synced across swipes, deletions, and chat forks. |
 | **Per-chat & one-shot notes** | Keep story-specific notes isolated per chat, queue one-shot guidance that auto-clears after the next reply lands, or share global notes across chats. |
 | **Cadence & Command Palette** | Run every N turns, force the next reply on demand, or trigger quick actions from Lumiverse's Command Palette (`Cmd/Ctrl+K`). |
 | **Your choice of model** | Uses a saved Lumiverse connection with an optional model override (plus an optional strong target for Jev routing). |
@@ -270,8 +270,10 @@ See [Lumiverse’s Decision connection setup](https://lumiverse.chat/guides/conn
 
 The per-chat **World State** ledger is enabled by default (`chats/<chatId>/world.json`), works both standalone (using structured `state_patch` output from the Director) and with Jev enabled, and is editable in the **World** tab.
 
-- **Tracked fields:** location, danger (`0–5`), tension (`0–5`), elapsed in-world clock, present cast, story threads, open hooks, offscreen pressures, and named character relationships.
-- **Per-field locks:** lock location, tension, danger, clock, or present cast in the **World** tab so automatic updates never overwrite manual edits.
+- **Tracked fields:** location, danger (`0–5`), tension (`0–5`), elapsed in-world clock, present cast, story threads, open hooks, offscreen pressures, named character relationships, and **Physical Space & Blocking** (room layout/barriers, named zones, prop locations/states, and per-character zone, posture, facing/proximity, and held items — including the player character).
+- **Visual Zone Map & spatial continuity:** the **World** tab renders characters and props grouped visually by zone with one-click zone movement, inline posture editing, and per-character or room-layout locks. When enabled, the reconciled `[Physical Space & Blocking]` summary is bundled directly inside `[LumiWorld Director]` so the main chat model stays anchored to exact physical positions without extra LLM calls.
+- **Optional background post-reply sync:** toggle **Sync space after each reply (background)** in the **World** tab to run a lightweight asynchronous extraction pass right after each assistant reply finishes, updating the zone map immediately (even on cadence-skipped turns) with zero wait time added to generation.
+- **Per-field & per-character locks:** lock location, tension, danger, clock, present cast, room layout, or individual characters in the **World** tab so automatic updates never overwrite manual edits.
 - **Timeline-safe checkpoints:** commits are staged during interception and saved with a `(messageId, swipeId)` checkpoint only after `GENERATION_ENDED` succeeds. Swiping (`MESSAGE_SWIPED`), deleting messages (`MESSAGE_DELETED`), and forking a chat (`CHAT_FORKED`) automatically keep the ledger aligned with the active timeline.
 - **Director visibility:** when **Scene state ledger** is enabled under Director context, the active summary is fed back into the Director prompt alongside Jev's `scene_state`.
 
