@@ -194,6 +194,9 @@ var DEFAULT_SETTINGS = {
   showLivePhasePill: true,
   worldStateEnabled: true,
   injectWorldStateToDirector: true,
+  spatialTrackingEnabled: true,
+  injectSpatialInDirectorBlock: true,
+  backgroundSpatialSync: false,
   jev: { ...DEFAULT_JEV_SETTINGS }
 };
 function asRecord(value) {
@@ -353,6 +356,9 @@ function normalizeSettings(value) {
     showLivePhasePill: typeof obj.showLivePhasePill === "boolean" ? obj.showLivePhasePill : DEFAULT_SETTINGS.showLivePhasePill,
     worldStateEnabled,
     injectWorldStateToDirector: typeof obj.injectWorldStateToDirector === "boolean" ? obj.injectWorldStateToDirector : DEFAULT_SETTINGS.injectWorldStateToDirector,
+    spatialTrackingEnabled: typeof obj.spatialTrackingEnabled === "boolean" ? obj.spatialTrackingEnabled : DEFAULT_SETTINGS.spatialTrackingEnabled,
+    injectSpatialInDirectorBlock: typeof obj.injectSpatialInDirectorBlock === "boolean" ? obj.injectSpatialInDirectorBlock : DEFAULT_SETTINGS.injectSpatialInDirectorBlock,
+    backgroundSpatialSync: typeof obj.backgroundSpatialSync === "boolean" ? obj.backgroundSpatialSync : DEFAULT_SETTINGS.backgroundSpatialSync,
     jev
   };
 }
@@ -800,6 +806,14 @@ function resolveGatePolicy(definition, settings) {
 
 // src/world-state.ts
 var WORLD_STATE_VERSION = 2;
+function defaultPhysicalSpace() {
+  return {
+    layoutNotes: "",
+    zones: [],
+    actors: [],
+    objects: []
+  };
+}
 function defaultWorldState() {
   return {
     version: WORLD_STATE_VERSION,
@@ -812,6 +826,7 @@ function defaultWorldState() {
     threads: [],
     offscreenPressures: [],
     relationships: [],
+    space: defaultPhysicalSpace(),
     clockMinutes: 0,
     lockedFields: {},
     updatedAt: 0
@@ -1044,6 +1059,29 @@ var CSS = `
 .lw-phase-pill { display:inline-flex; align-items:center; gap:7px; margin:4px 8px; padding:4px 10px; border:1px solid var(--lumiverse-primary-muted); border-radius:999px; background:var(--lumiverse-primary-soft); color:var(--lumiverse-primary-text); font:11.5px/1.3 var(--lumiverse-font-family,system-ui,sans-serif); font-weight:600; }
 .lw-phase-pill-dot { width:6px; height:6px; border-radius:50%; background:var(--lumiverse-primary); animation:lw-pulse 1.2s ease-in-out infinite; }
 @keyframes lw-pulse { 0%,100%{opacity:1;} 50%{opacity:.35;} }
+
+/* --- Visual Zone Map & Physical Space Blocking ---------------------- */
+.lw-space-map { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr)); }
+.lw-zone-tile { display:grid; gap:8px; align-content:start; padding:10px; border:1px solid var(--lumiverse-border); border-radius:10px; background:var(--lumiverse-fill-subtle); }
+.lw-zone-tile[data-unassigned="true"] { border-style:dashed; }
+.lw-zone-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.lw-zone-title { display:inline-flex; align-items:center; gap:6px; font-size:11.5px; font-weight:650; letter-spacing:.03em; text-transform:uppercase; color:var(--lumiverse-primary-text); }
+.lw-zone-head .lw-button { min-height:22px; padding:1px 6px; font-size:10.5px; }
+.lw-actor-card { display:grid; gap:5px; padding:8px 9px; border:1px solid var(--lumiverse-border); border-radius:8px; background:var(--lumiverse-surface-raised); font-size:12px; }
+.lw-actor-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.lw-actor-id { display:inline-flex; align-items:center; gap:6px; min-width:0; }
+.lw-avatar { display:grid; place-items:center; width:22px; height:22px; flex:none; border-radius:999px; background:var(--lumiverse-primary-soft); color:var(--lumiverse-primary-text); font-size:10.5px; font-weight:700; }
+.lw-actor-name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.lw-actor-meta { display:grid; gap:2px; font-size:11.5px; color:var(--lumiverse-text-muted); line-height:1.4; }
+.lw-actor-meta strong { color:var(--lumiverse-text); font-weight:550; }
+.lw-actor-bar { display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-top:2px; }
+.lw-actor-bar .lw-select { min-height:24px; padding:2px 6px; font-size:11px; flex:1 1 110px; }
+.lw-actor-bar .lw-button { min-height:24px; padding:2px 7px; font-size:10.5px; }
+.lw-actor-edit { display:grid; gap:6px; padding-top:4px; border-top:1px solid var(--lumiverse-border); }
+.lw-actor-edit .lw-input { min-height:30px; padding:5px 8px; font-size:11.5px; }
+.lw-prop-list { display:flex; flex-wrap:wrap; gap:5px; padding-top:4px; border-top:1px dashed var(--lumiverse-border); }
+.lw-space-subform { display:grid; gap:7px; padding:9px 10px; border:1px solid var(--lumiverse-border); border-radius:8px; background:var(--lumiverse-fill-subtle); }
+.lw-space-subform .lw-input, .lw-space-subform .lw-select { min-height:32px; padding:6px 8px; font-size:12px; }
 .lw-diag-unused .lw-diag-list { margin-top:8px; }
 .lw-diag-list { display:grid; gap:4px; max-height:360px; overflow:auto; }
 .lw-diag-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:4px 10px; padding:8px 10px; border:1px solid var(--lumiverse-border); border-radius:8px; background:var(--lumiverse-fill-subtle); }
@@ -1205,6 +1243,9 @@ function setup(ctx) {
   let notesOpen = false;
   let runsOpen = false;
   let pendingWorldReset = false;
+  let editingActorId = null;
+  let addActorOpen = false;
+  let addPropOpen = false;
   let jevOpen = false;
   let jevAdvancedOpen = false;
   let gatesOpen = false;
@@ -2777,13 +2818,16 @@ function setup(ctx) {
       head.append(forceBtn);
       chatCard.append(head);
       const ws = state?.worldState;
-      if (draft.worldStateEnabled && ws && ws.turn > 0) {
+      const actorCount = ws?.space?.actors?.length ?? 0;
+      if (draft.worldStateEnabled && ws && (ws.turn > 0 || actorCount > 0)) {
         const strip = el("div", "lw-scene-strip");
         const badges = el("div", "lw-scene-strip-badges");
         if (ws.location)
           badges.append(pill(ws.location, "primary"));
         badges.append(pill(`Tension ${ws.tension}/5`, ws.tension >= 4 ? "warning" : "neutral"));
         badges.append(pill(`Danger ${ws.danger}/5`, ws.danger >= 4 ? "error" : "neutral"));
+        if (actorCount > 0)
+          badges.append(pill(`${actorCount} positioned`, "success"));
         const openThreads = ws.threads.filter((t) => t.status === "open").length;
         if (openThreads > 0)
           badges.append(pill(`${openThreads} open thread${openThreads === 1 ? "" : "s"}`));
@@ -2851,7 +2895,7 @@ function setup(ctx) {
     const context = el("section", "lw-section");
     context.append(el("h2", "lw-section-title", "Include in context"));
     const contextRows = el("div", "lw-context");
-    contextRows.append(switchField("Character", draft.includeCharacter, (includeCharacter) => mutate({ includeCharacter })), switchField("User persona", draft.includeUserPersona, (includeUserPersona) => mutate({ includeUserPersona })), switchField("Activated World Info", draft.includeWorldInfoEntries, (includeWorldInfoEntries) => mutate({ includeWorldInfoEntries })), switchField("Scene state ledger", draft.injectWorldStateToDirector, (injectWorldStateToDirector) => mutate({ injectWorldStateToDirector }), "Send this chat’s saved World State summary to the Director."));
+    contextRows.append(switchField("Character", draft.includeCharacter, (includeCharacter) => mutate({ includeCharacter })), switchField("User persona", draft.includeUserPersona, (includeUserPersona) => mutate({ includeUserPersona })), switchField("Activated World Info", draft.includeWorldInfoEntries, (includeWorldInfoEntries) => mutate({ includeWorldInfoEntries })), switchField("Scene state ledger", draft.injectWorldStateToDirector, (injectWorldStateToDirector) => mutate({ injectWorldStateToDirector }), "Send this chat’s saved World State summary to the Director."), switchField("Physical space & postures", draft.spatialTrackingEnabled, (spatialTrackingEnabled) => mutate({ spatialTrackingEnabled }, true), "Track room zones, character positions, postures, facing, and held props outside chat history."), switchField("Bundle spatial continuity in Director block", draft.injectSpatialInDirectorBlock, (injectSpatialInDirectorBlock) => mutate({ injectSpatialInDirectorBlock }), "Appends the reconciled [Physical Space & Blocking] anchor inside [LumiWorld Director] for the main chat model."));
     context.append(contextRows);
     view.append(context);
     const delivery = el("section", "lw-section");
@@ -3065,6 +3109,266 @@ function setup(ctx) {
     clockBtns.append(button("+15m", () => sendWorldEdit(chatId, { clockAdvanceMinutes: 15 })), button("+1h", () => sendWorldEdit(chatId, { clockAdvanceMinutes: 60 })), button("+1d", () => sendWorldEdit(chatId, { clockAdvanceMinutes: 1440 })), button("Zero clock", () => sendWorldEdit(chatId, { clockMinutes: 0 })));
     overview.append(clockHead, clockBtns);
     view.append(overview);
+    const space = ws.space ?? defaultPhysicalSpace();
+    const spaceCard = el("section", "lw-world-card");
+    spaceCard.dataset.lwSpaceSection = "";
+    const spaceHead = el("div", "lw-world-head");
+    spaceHead.append(el("h2", "lw-section-title", `Physical space & blocking (${space.actors.length})`), lockBtn("space", "physical space layout"));
+    spaceCard.append(spaceHead);
+    const spaceToggles = el("div", "lw-context");
+    spaceToggles.append(switchField("Track physical space & postures", draft.spatialTrackingEnabled, (spatialTrackingEnabled) => mutate({ spatialTrackingEnabled }, true), "Reconciles positions, postures, and props during each Director turn (0 extra LLM calls)."), switchField("Sync space after each reply (background)", draft.backgroundSpatialSync, (backgroundSpatialSync) => mutate({ backgroundSpatialSync }), "Optional lightweight async pass after each reply so the map updates immediately, even on skipped turns."));
+    spaceCard.append(spaceToggles);
+    const layoutInput = el("textarea", "lw-textarea");
+    layoutInput.value = space.layoutNotes;
+    layoutInput.placeholder = "Room layout, distances, exits, barriers (e.g. Oak desk faces doorway across a 12ft rug; window jammed)…";
+    layoutInput.setAttribute("aria-label", "Physical layout notes");
+    layoutInput.dataset.lwSpaceLayout = "";
+    layoutInput.style.minHeight = "56px";
+    layoutInput.addEventListener("change", () => sendWorldEdit(chatId, { setLayoutNotes: layoutInput.value.trim() || null }));
+    spaceCard.append(field("Layout & barriers", layoutInput));
+    const orderedZones = [...space.zones];
+    const seenZones = new Set(orderedZones.map((z) => z.toLowerCase()));
+    for (const actor of space.actors) {
+      if (actor.zone && !seenZones.has(actor.zone.toLowerCase())) {
+        orderedZones.push(actor.zone);
+        seenZones.add(actor.zone.toLowerCase());
+      }
+    }
+    for (const obj of space.objects) {
+      if (obj.zone && !seenZones.has(obj.zone.toLowerCase())) {
+        orderedZones.push(obj.zone);
+        seenZones.add(obj.zone.toLowerCase());
+      }
+    }
+    const unassignedActors = space.actors.filter((actor) => !actor.zone);
+    const unassignedObjects = space.objects.filter((obj) => !obj.zone);
+    const renderActorCard = (actor) => {
+      const card = el("div", "lw-actor-card");
+      card.dataset.lwActor = actor.id;
+      const head = el("div", "lw-actor-head");
+      const idRow = el("div", "lw-actor-id");
+      const initials = actor.name.split(/\s+/).map((part) => part[0] ?? "").join("").slice(0, 2).toUpperCase() || "?";
+      idRow.append(el("span", "lw-avatar", initials), el("span", "lw-actor-name", actor.name));
+      const controls = el("div", "lw-item-actions");
+      const aLock = el("button", "lw-lock-btn", actor.locked ? "Locked" : "Lock");
+      aLock.type = "button";
+      aLock.dataset.locked = String(Boolean(actor.locked));
+      aLock.dataset.lwActorLock = actor.id;
+      aLock.setAttribute("aria-pressed", String(Boolean(actor.locked)));
+      aLock.setAttribute("aria-label", `${actor.locked ? "Unlock" : "Lock"} ${actor.name} position`);
+      aLock.addEventListener("click", () => sendWorldEdit(chatId, { toggleActorLock: { id: actor.id, locked: !actor.locked } }));
+      const editBtn = button(editingActorId === actor.id ? "Close" : "Edit", () => {
+        editingActorId = editingActorId === actor.id ? null : actor.id;
+        render();
+      });
+      editBtn.setAttribute("aria-label", `Edit ${actor.name} posture`);
+      const remBtn = button("×", () => sendWorldEdit(chatId, { removeActor: actor.id }));
+      remBtn.setAttribute("aria-label", `Remove ${actor.name} position`);
+      controls.append(aLock, editBtn, remBtn);
+      head.append(idRow, controls);
+      card.append(head);
+      const meta = el("div", "lw-actor-meta");
+      if (actor.posture) {
+        const line = el("div");
+        line.append(el("strong", undefined, "Posture: "), document.createTextNode(actor.posture));
+        meta.append(line);
+      }
+      if (actor.orientation) {
+        const line = el("div");
+        line.append(el("strong", undefined, "Facing: "), document.createTextNode(actor.orientation));
+        meta.append(line);
+      }
+      if (actor.holding) {
+        const line = el("div");
+        line.append(el("strong", undefined, "Holding: "), document.createTextNode(actor.holding));
+        meta.append(line);
+      }
+      if (!meta.childElementCount)
+        meta.append(el("div", undefined, "No posture details yet."));
+      card.append(meta);
+      if (orderedZones.length > 0 && editingActorId !== actor.id) {
+        const bar = el("div", "lw-actor-bar");
+        const moveSel = el("select", "lw-select");
+        moveSel.setAttribute("aria-label", `Move ${actor.name} to zone`);
+        moveSel.dataset.lwActorMove = actor.id;
+        const noneOpt = el("option", undefined, "Unassigned");
+        noneOpt.value = "";
+        noneOpt.selected = !actor.zone;
+        moveSel.append(noneOpt);
+        for (const z of orderedZones) {
+          const opt = el("option", undefined, z);
+          opt.value = z;
+          opt.selected = actor.zone.toLowerCase() === z.toLowerCase();
+          moveSel.append(opt);
+        }
+        moveSel.addEventListener("change", () => sendWorldEdit(chatId, {
+          upsertActor: { id: actor.id, name: actor.name, zone: moveSel.value }
+        }));
+        bar.append(moveSel);
+        card.append(bar);
+      }
+      if (editingActorId === actor.id) {
+        const editBox = el("div", "lw-actor-edit");
+        const zoneIn = textInput(actor.zone, "Zone (e.g. Oak desk)", `${actor.name} zone`, () => {});
+        const postureIn = textInput(actor.posture, "Posture (e.g. sitting, leaning forward)", `${actor.name} posture`, () => {});
+        const orientIn = textInput(actor.orientation, "Facing / proximity (e.g. facing door, arm's reach)", `${actor.name} orientation`, () => {});
+        const holdIn = textInput(actor.holding, "Holding / contact (e.g. brass lantern)", `${actor.name} holding`, () => {});
+        const saveRow = el("div", "lw-actor-bar");
+        saveRow.append(button("Save", () => {
+          editingActorId = null;
+          sendWorldEdit(chatId, {
+            upsertActor: {
+              id: actor.id,
+              name: actor.name,
+              zone: zoneIn.value.trim(),
+              posture: postureIn.value.trim(),
+              orientation: orientIn.value.trim(),
+              holding: holdIn.value.trim()
+            }
+          });
+        }, true), button("Cancel", () => {
+          editingActorId = null;
+          render();
+        }));
+        editBox.append(zoneIn, postureIn, orientIn, holdIn, saveRow);
+        card.append(editBox);
+      }
+      return card;
+    };
+    if (orderedZones.length || unassignedActors.length || unassignedObjects.length) {
+      const mapGrid = el("div", "lw-space-map");
+      mapGrid.dataset.lwSpaceMap = "";
+      for (const zone of orderedZones) {
+        const key = zone.toLowerCase();
+        const tile = el("div", "lw-zone-tile");
+        tile.dataset.lwZoneTile = zone;
+        const zActors = space.actors.filter((a) => a.zone.toLowerCase() === key);
+        const zObjects = space.objects.filter((o) => o.zone.toLowerCase() === key);
+        const zHead = el("div", "lw-zone-head");
+        zHead.append(el("span", "lw-zone-title", `${zone} (${zActors.length})`));
+        const delZone = button("×", () => sendWorldEdit(chatId, { removeZone: zone }));
+        delZone.setAttribute("aria-label", `Remove zone ${zone}`);
+        zHead.append(delZone);
+        tile.append(zHead);
+        if (zActors.length) {
+          for (const actor of zActors)
+            tile.append(renderActorCard(actor));
+        } else {
+          tile.append(el("p", "lw-hint", "Empty zone"));
+        }
+        if (zObjects.length) {
+          const props = el("div", "lw-prop-list");
+          for (const obj of zObjects) {
+            const chip = el("span", "lw-chip");
+            chip.append(el("span", undefined, obj.state ? `${obj.name} · ${obj.state}` : obj.name));
+            const rem = el("button", undefined, "×");
+            rem.type = "button";
+            rem.setAttribute("aria-label", `Remove prop ${obj.name}`);
+            rem.addEventListener("click", () => sendWorldEdit(chatId, { removeObject: obj.id }));
+            chip.append(rem);
+            props.append(chip);
+          }
+          tile.append(props);
+        }
+        mapGrid.append(tile);
+      }
+      if (unassignedActors.length || unassignedObjects.length) {
+        const tile = el("div", "lw-zone-tile");
+        tile.dataset.unassigned = "true";
+        tile.dataset.lwZoneTile = "__unassigned__";
+        tile.append(el("span", "lw-zone-title", `Unassigned (${unassignedActors.length})`));
+        for (const actor of unassignedActors)
+          tile.append(renderActorCard(actor));
+        if (unassignedObjects.length) {
+          const props = el("div", "lw-prop-list");
+          for (const obj of unassignedObjects) {
+            const chip = el("span", "lw-chip");
+            chip.append(el("span", undefined, obj.state ? `${obj.name} · ${obj.state}` : obj.name));
+            const rem = el("button", undefined, "×");
+            rem.type = "button";
+            rem.setAttribute("aria-label", `Remove prop ${obj.name}`);
+            rem.addEventListener("click", () => sendWorldEdit(chatId, { removeObject: obj.id }));
+            chip.append(rem);
+            props.append(chip);
+          }
+          tile.append(props);
+        }
+        mapGrid.append(tile);
+      }
+      spaceCard.append(mapGrid);
+    } else {
+      spaceCard.append(el("p", "lw-hint", "No zones or character positions tracked yet. Add zones below or generate a reply to populate the map automatically."));
+    }
+    const zoneAdd = el("div", "lw-inline-add");
+    const zoneInput = textInput("", "Add zone (e.g. Bay window, Bar counter)…", "Add spatial zone", () => {});
+    zoneInput.dataset.lwAddZoneInput = "";
+    const submitZone = () => {
+      const val = zoneInput.value.trim();
+      if (!val)
+        return;
+      zoneInput.value = "";
+      sendWorldEdit(chatId, { addZone: val });
+    };
+    zoneInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitZone();
+      }
+    });
+    zoneAdd.append(zoneInput, button("Add zone", submitZone));
+    spaceCard.append(zoneAdd);
+    const addBtns = el("div", "lw-preset-pills");
+    addBtns.append(button(addActorOpen ? "Hide character form" : "+ Character position", () => {
+      addActorOpen = !addActorOpen;
+      render();
+    }), button(addPropOpen ? "Hide prop form" : "+ Prop / item", () => {
+      addPropOpen = !addPropOpen;
+      render();
+    }));
+    spaceCard.append(addBtns);
+    if (addActorOpen) {
+      const form = el("div", "lw-space-subform");
+      const nameIn = textInput("", "Character name (including player)…", "New actor name", () => {});
+      const zoneIn = textInput("", "Zone (e.g. Oak desk)", "New actor zone", () => {});
+      const postureIn = textInput("", "Posture (e.g. seated, arms crossed)", "New actor posture", () => {});
+      const orientIn = textInput("", "Facing / proximity (e.g. facing door)", "New actor orientation", () => {});
+      const holdIn = textInput("", "Holding / contact (optional)", "New actor holding", () => {});
+      const addActorBtn = button("Add character position", () => {
+        const name = nameIn.value.trim();
+        if (!name)
+          return;
+        addActorOpen = false;
+        sendWorldEdit(chatId, {
+          upsertActor: {
+            name,
+            zone: zoneIn.value.trim(),
+            posture: postureIn.value.trim(),
+            orientation: orientIn.value.trim(),
+            holding: holdIn.value.trim()
+          }
+        });
+      }, true);
+      form.append(nameIn, zoneIn, postureIn, orientIn, holdIn, addActorBtn);
+      spaceCard.append(form);
+    }
+    if (addPropOpen) {
+      const form = el("div", "lw-space-subform");
+      const nameIn = textInput("", "Prop name (e.g. Brass lantern)", "New prop name", () => {});
+      const zoneIn = textInput("", "Zone (e.g. Oak desk)", "New prop zone", () => {});
+      const stateIn = textInput("", "State (e.g. lit, locked, shattered)", "New prop state", () => {});
+      const addPropBtn = button("Add prop", () => {
+        const name = nameIn.value.trim();
+        if (!name)
+          return;
+        addPropOpen = false;
+        sendWorldEdit(chatId, {
+          upsertObject: { name, zone: zoneIn.value.trim(), state: stateIn.value.trim() }
+        });
+      }, true);
+      form.append(nameIn, zoneIn, stateIn, addPropBtn);
+      spaceCard.append(form);
+    }
+    view.append(spaceCard);
     const castCard = el("section", "lw-world-card");
     const castHead = el("div", "lw-world-head");
     castHead.append(el("h2", "lw-section-title", `Present cast (${ws.characters.length})`), lockBtn("characters", "present cast"));

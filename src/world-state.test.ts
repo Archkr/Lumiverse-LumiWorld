@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { JevGateRecord } from "./shared";
 import {
   applyManualWorldStateEdit,
+  applySpatialPatch,
   applyWorldStatePatch,
   commitWorldState,
   defaultWorldState,
@@ -11,6 +12,7 @@ import {
   loadWorldState,
   normalizeWorldState,
   normalizeWorldStateDocument,
+  projectSpatialState,
   projectWorldState,
   recordWorldStateCheckpoint,
   resolveBaselineForGeneration,
@@ -347,5 +349,53 @@ describe("persistence", () => {
     const rolled = rollbackWorldStateForDeletedMessages(doc, ["m2"]);
     expect(rolled.state.location).toBe("Pier");
     expect(rolled.checkpoints).toHaveLength(1);
+  });
+
+  test("tracks physical space zones, actor postures, locks, props, and zone-grouped projection", () => {
+    let state = applyWorldStatePatch(defaultWorldState(), {
+      location: "Dim Study",
+      spatialPatch: {
+        layoutNotes: "Desk faces doorway across a 12ft rug",
+        zonesAdd: ["Oak Desk", "Doorway"],
+        actorsUpsert: [
+          { name: "Ada", zone: "Oak Desk", posture: "sitting on edge", orientation: "facing Alex", holding: "letter" },
+          { name: "Alex", zone: "Doorway", posture: "standing rigid", orientation: "facing Ada", holding: "doorknob" },
+        ],
+        objectsUpsert: [{ name: "Brass Lantern", zone: "Oak Desk", state: "lit" }],
+      },
+    }, 1);
+
+    const spatial = projectSpatialState(state)!;
+    expect(spatial).toContain("Setting: Dim Study");
+    expect(spatial).toContain("Layout: Desk faces doorway across a 12ft rug");
+    expect(spatial).toContain("- Oak Desk: Ada (sitting on edge; facing Alex; holding letter) · Props: Brass Lantern (lit)");
+    expect(spatial).toContain("- Doorway: Alex (standing rigid; facing Ada; holding doorknob)");
+    expect(projectWorldState(state)).toContain("Physical space:");
+
+    // Lock Alex and room space, then apply automatic patch: locked actor & layout must stay untouched while Ada updates.
+    const alexId = state.space.actors.find((a) => a.name === "Alex")!.id;
+    state = applyManualWorldStateEdit(state, {
+      toggleActorLock: { id: alexId, locked: true },
+      toggleLock: { field: "space", locked: true },
+    });
+    state = {
+      ...state,
+      space: applySpatialPatch(state.space, {
+        layoutNotes: "Should not overwrite locked layout",
+        actorsUpsert: [
+          { name: "Alex", zone: "Oak Desk", posture: "teleported" },
+          { name: "Ada", posture: "standing up" },
+        ],
+      }, 2, Boolean(state.lockedFields.space)),
+    };
+    const alexAfter = state.space.actors.find((a) => a.name === "Alex")!;
+    const adaAfter = state.space.actors.find((a) => a.name === "Ada")!;
+    expect(state.space.layoutNotes).toBe("Desk faces doorway across a 12ft rug");
+    expect(alexAfter.zone).toBe("Doorway");
+    expect(alexAfter.posture).toBe("standing rigid");
+    // Ada merged only posture, keeping her existing zone, orientation, and holding!
+    expect(adaAfter.posture).toBe("standing up");
+    expect(adaAfter.holding).toBe("letter");
+    expect(adaAfter.zone).toBe("Oak Desk");
   });
 });

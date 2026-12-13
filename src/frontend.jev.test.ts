@@ -1264,6 +1264,7 @@ describe("v0.6 World tab, per-chat notes, injection controls, and Jev presets", 
         threads: [{ id: "t1", label: "Harbour debt", status: "open", lastAdvanced: 2 }],
         offscreenPressures: [{ id: "p1", label: "Patrol closing", status: "active", lastAdvanced: 3 }],
         relationships: [{ character: "Ada", stance: 2, updatedTurn: 2 }],
+        space: { layoutNotes: "", zones: [], actors: [], objects: [] },
         clockMinutes: 90, lockedFields: {}, updatedAt: 10,
       },
     }));
@@ -1310,6 +1311,49 @@ describe("v0.6 World tab, per-chat notes, injection controls, and Jev presets", 
     harness.advanceSave();
     const save = harness.sent.filter((m) => m.type === "save_settings").at(-1);
     expect(save?.type === "save_settings" && save.settings.jev?.minConfidence).toBe(0.65);
+    harness.destroy();
+  });
+
+  test("renders the Visual Zone Map in the World tab and dispatches actor moves, locks, and zone additions", () => {
+    const harness = mount(makeState({
+      activeChatId: "chat-1",
+      worldState: {
+        version: 2, turn: 2, location: "Dim Study", danger: 1, tension: 2,
+        characters: ["Ada"], hooks: [], threads: [], offscreenPressures: [], relationships: [],
+        space: {
+          layoutNotes: "Desk faces doorway",
+          zones: ["Oak Desk", "Doorway"],
+          actors: [
+            { id: "actor-ada", name: "Ada", zone: "Oak Desk", posture: "seated", orientation: "facing User", holding: "lantern", updatedTurn: 2 },
+            { id: "actor-user", name: "User", zone: "Doorway", posture: "standing", orientation: "facing Ada", holding: "", updatedTurn: 2 },
+          ],
+          objects: [{ id: "obj-lantern", name: "Brass Lantern", zone: "Oak Desk", state: "lit" }],
+        },
+        clockMinutes: 15, lockedFields: {}, updatedAt: 10,
+      },
+    }));
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
+    const map = harness.root.querySelector<HTMLElement>("[data-lw-space-map]")!;
+    expect(map).not.toBeNull();
+    expect(map.querySelectorAll("[data-lw-zone-tile]")).toHaveLength(2);
+    expect(map.textContent).toContain("seated");
+    expect(map.textContent).toContain("Brass Lantern");
+
+    // Lock Ada's position.
+    map.querySelector<HTMLButtonElement>('[data-lw-actor-lock="actor-ada"]')!.click();
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.toggleActorLock?.id === "actor-ada" && m.patch.toggleActorLock.locked)).toBe(true);
+
+    // Move User to Oak Desk via the inline zone dropdown.
+    const moveSel = map.querySelector<HTMLSelectElement>('[data-lw-actor-move="actor-user"]')!;
+    moveSel.value = "Oak Desk";
+    moveSel.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.upsertActor?.id === "actor-user" && m.patch.upsertActor.zone === "Oak Desk")).toBe(true);
+
+    // Add a new zone.
+    const zoneInput = harness.root.querySelector<HTMLInputElement>("[data-lw-add-zone-input]")!;
+    zoneInput.value = "Bay Window";
+    zoneInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.addZone === "Bay Window")).toBe(true);
     harness.destroy();
   });
 });

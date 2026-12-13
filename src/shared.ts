@@ -50,6 +50,31 @@ export const DEFAULT_CHAT_NOTES: ChatNotesState = {
   updatedAt: 0,
 };
 
+export interface SpatialActorPatch {
+  name: string;
+  zone?: string;
+  posture?: string;
+  orientation?: string;
+  holding?: string;
+}
+
+export interface SpatialObjectPatch {
+  name: string;
+  zone?: string;
+  state?: string;
+}
+
+export interface SpatialPatch {
+  layoutNotes?: string | null;
+  zonesAdd?: string[];
+  zonesRemove?: string[];
+  zonesReplace?: string[];
+  actorsUpsert?: SpatialActorPatch[];
+  actorsRemove?: string[];
+  objectsUpsert?: SpatialObjectPatch[];
+  objectsRemove?: string[];
+}
+
 export interface DirectorStatePatch {
   location?: string | null;
   dangerDelta?: number;
@@ -62,6 +87,7 @@ export interface DirectorStatePatch {
   pressureResolve?: string;
   relationshipDelta?: { character: string; delta: number };
   clockAdvanceMinutes?: number;
+  space?: SpatialPatch;
 }
 
 export type LlmMessagePartLike =
@@ -111,6 +137,9 @@ export interface LumiWorldSettings {
   showLivePhasePill: boolean;
   worldStateEnabled: boolean;
   injectWorldStateToDirector: boolean;
+  spatialTrackingEnabled: boolean;
+  injectSpatialInDirectorBlock: boolean;
+  backgroundSpatialSync: boolean;
   jev: JevSettings;
 }
 
@@ -655,6 +684,9 @@ export const DEFAULT_SETTINGS: LumiWorldSettings = {
   showLivePhasePill: true,
   worldStateEnabled: true,
   injectWorldStateToDirector: true,
+  spatialTrackingEnabled: true,
+  injectSpatialInDirectorBlock: true,
+  backgroundSpatialSync: false,
   jev: { ...DEFAULT_JEV_SETTINGS },
 };
 
@@ -1047,6 +1079,15 @@ export function normalizeSettings(value: unknown): LumiWorldSettings {
     injectWorldStateToDirector: typeof obj.injectWorldStateToDirector === "boolean"
       ? obj.injectWorldStateToDirector
       : DEFAULT_SETTINGS.injectWorldStateToDirector,
+    spatialTrackingEnabled: typeof obj.spatialTrackingEnabled === "boolean"
+      ? obj.spatialTrackingEnabled
+      : DEFAULT_SETTINGS.spatialTrackingEnabled,
+    injectSpatialInDirectorBlock: typeof obj.injectSpatialInDirectorBlock === "boolean"
+      ? obj.injectSpatialInDirectorBlock
+      : DEFAULT_SETTINGS.injectSpatialInDirectorBlock,
+    backgroundSpatialSync: typeof obj.backgroundSpatialSync === "boolean"
+      ? obj.backgroundSpatialSync
+      : DEFAULT_SETTINGS.backgroundSpatialSync,
     jev,
   };
 }
@@ -1487,6 +1528,7 @@ export function buildControllerMessages(
       rejectedSwipe?: string | null;
       regenFeedback?: string | null;
       worldStateEnabled?: boolean;
+      spatialTrackingEnabled?: boolean;
     },
 ): LlmMessageLike[] {
   const identity = normalizeIdentityMacros({
@@ -1497,6 +1539,7 @@ export function buildControllerMessages(
   const chatNotes = resolveIdentityMacros(context.chatNotes ?? "", identity).trim();
   const oneShotNote = resolveIdentityMacros(context.oneShotNote ?? "", identity).trim();
   const includeStatePatchSchema = context.worldStateEnabled ?? settings.worldStateEnabled;
+  const includeSpatialSchema = includeStatePatchSchema && (context.spatialTrackingEnabled ?? settings.spatialTrackingEnabled);
   const vars: ControllerTemplateContext = {
     prompt: snapshot.prompt,
     generationType: context.generationType,
@@ -1516,6 +1559,11 @@ export function buildControllerMessages(
   if (includeStatePatchSchema) {
     systemParts.push(
       'Optional scene-state ledger update: when returning JSON, you may also include an optional "state_patch" object with only the fields that genuinely changed this turn: {"location":"optional place","danger_delta":-1|0|1,"tension_delta":-2..2,"characters_add":["NPC"],"characters_remove":["NPC"],"hook_add":"optional short open hook","hook_resolve":"optional resolved hook","pressure_add":"optional offscreen pressure","pressure_resolve":"optional resolved pressure","relationship_delta":{"character":"NPC","delta":-2..2},"clock_advance_minutes":0}. Omit unchanged fields or omit state_patch entirely if nothing persisted changed.',
+    );
+  }
+  if (includeSpatialSchema) {
+    systemParts.push(
+      `Optional physical-space reconciliation: inside "state_patch.space" (or top-level "spatial_patch"), reconcile any physical layout, character positions, postures, facing/proximity, or held items established in the latest assistant reply and latest player action (including ${identity.userName}): {"layout_notes":"room geometry/exits/barriers","zones_add":["desk","doorway"],"zones_replace":["optional new room zones when moving rooms"],"actors_upsert":[{"name":"Character","zone":"desk","posture":"sitting on edge","orientation":"facing ${identity.userName} across room","holding":"lantern"}],"actors_remove":["Departed NPC"],"objects_upsert":[{"name":"brass lantern","zone":"desk","state":"lit"}],"objects_remove":["removed prop"]}. Only include fields that changed or were newly established; never teleport a character who did not move.`,
     );
   }
   const renderedSystem = systemParts.join("\n\n");
@@ -1766,15 +1814,100 @@ function cleanPatchInt(value: unknown, min: number, max: number): number | undef
   return Math.min(max, Math.max(min, rounded));
 }
 
-/** Parses an optional structured `state_patch` object from JSON Director output. */
+/** Parses a structured spatial blocking patch from an object candidate. */
+export function parseSpatialPatchObject(candidate: unknown): SpatialPatch | null {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+  const obj = candidate as Record<string, unknown>;
+  const patch: SpatialPatch = {};
+
+  if (obj.layout_notes === null || obj.layoutNotes === null) {
+    patch.layoutNotes = null;
+  } else {
+    const notes = cleanShortPatchText(obj.layout_notes ?? obj.layoutNotes, 280);
+    if (notes) patch.layoutNotes = notes;
+  }
+
+  const zonesAdd = cleanPatchStringList(obj.zones_add ?? obj.zonesAdd, 10);
+  if (zonesAdd) patch.zonesAdd = zonesAdd;
+  const zonesRemove = cleanPatchStringList(obj.zones_remove ?? obj.zonesRemove, 10);
+  if (zonesRemove) patch.zonesRemove = zonesRemove;
+  const zonesReplace = cleanPatchStringList(obj.zones_replace ?? obj.zonesReplace, 10);
+  if (zonesReplace) patch.zonesReplace = zonesReplace;
+
+  const rawActors = obj.actors_upsert ?? obj.actorsUpsert ?? obj.actors;
+  if (Array.isArray(rawActors)) {
+    const actors: SpatialActorPatch[] = [];
+    for (const item of rawActors) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const name = cleanShortPatchText(rec.name, 80);
+      if (!name) continue;
+      const entry: SpatialActorPatch = { name };
+      const zone = cleanShortPatchText(rec.zone ?? rec.position ?? rec.location, 80);
+      if (zone !== undefined) entry.zone = zone;
+      const posture = cleanShortPatchText(rec.posture ?? rec.stance, 140);
+      if (posture !== undefined) entry.posture = posture;
+      const orientation = cleanShortPatchText(rec.orientation ?? rec.facing ?? rec.proximity, 140);
+      if (orientation !== undefined) entry.orientation = orientation;
+      const holding = cleanShortPatchText(rec.holding ?? rec.contact ?? rec.carrying, 120);
+      if (holding !== undefined) entry.holding = holding;
+      actors.push(entry);
+      if (actors.length >= 16) break;
+    }
+    if (actors.length) patch.actorsUpsert = actors;
+  }
+
+  const actorsRemove = cleanPatchStringList(obj.actors_remove ?? obj.actorsRemove, 10);
+  if (actorsRemove) patch.actorsRemove = actorsRemove;
+
+  const rawObjects = obj.objects_upsert ?? obj.objectsUpsert ?? obj.objects;
+  if (Array.isArray(rawObjects)) {
+    const objects: SpatialObjectPatch[] = [];
+    for (const item of rawObjects) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const name = cleanShortPatchText(rec.name, 80);
+      if (!name) continue;
+      const entry: SpatialObjectPatch = { name };
+      const zone = cleanShortPatchText(rec.zone ?? rec.location, 80);
+      if (zone !== undefined) entry.zone = zone;
+      const state = cleanShortPatchText(rec.state ?? rec.status, 120);
+      if (state !== undefined) entry.state = state;
+      objects.push(entry);
+      if (objects.length >= 12) break;
+    }
+    if (objects.length) patch.objectsUpsert = objects;
+  }
+
+  const objectsRemove = cleanPatchStringList(obj.objects_remove ?? obj.objectsRemove, 10);
+  if (objectsRemove) patch.objectsRemove = objectsRemove;
+
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
+/** Parses a `spatial_patch` (top-level or nested in `state_patch.space`) from raw JSON text. */
+export function parseSpatialPatch(raw: unknown): SpatialPatch | null {
+  if (typeof raw !== "string") return null;
+  const parsed = findJsonObject(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const root = parsed as Record<string, unknown>;
+  const statePatch = root.state_patch ?? root.statePatch;
+  const nested = statePatch && typeof statePatch === "object" && !Array.isArray(statePatch)
+    ? (statePatch as Record<string, unknown>).space ?? (statePatch as Record<string, unknown>).spatial_patch ?? (statePatch as Record<string, unknown>).spatialPatch
+    : undefined;
+  return parseSpatialPatchObject(nested ?? root.spatial_patch ?? root.spatialPatch ?? root.space);
+}
+
+/** Parses an optional structured `state_patch` object (and spatial patch) from JSON Director output. */
 export function parseControllerStatePatch(raw: unknown): DirectorStatePatch | null {
   if (typeof raw !== "string") return null;
   const parsed = findJsonObject(raw);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const root = parsed as Record<string, unknown>;
   const candidate = root.state_patch ?? root.statePatch;
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
-  const obj = candidate as Record<string, unknown>;
+  const obj = candidate && typeof candidate === "object" && !Array.isArray(candidate)
+    ? (candidate as Record<string, unknown>)
+    : {};
   const patch: DirectorStatePatch = {};
 
   if (obj.location === null) {
@@ -1812,8 +1945,45 @@ export function parseControllerStatePatch(raw: unknown): DirectorStatePatch | nu
   if (clockAdvanceMinutes !== undefined && clockAdvanceMinutes > 0) {
     patch.clockAdvanceMinutes = clockAdvanceMinutes;
   }
+  const space = parseSpatialPatchObject(obj.space ?? obj.spatial_patch ?? obj.spatialPatch ?? root.spatial_patch ?? root.spatialPatch);
+  if (space) patch.space = space;
 
   return Object.keys(patch).length > 0 ? patch : null;
+}
+
+export function parseSpatialPatchFromResponse(response: unknown): SpatialPatch | null {
+  return parseSpatialPatch(extractControllerResponseText(response));
+}
+
+/** Builds a lightweight extraction prompt for optional background post-reply spatial sync. */
+export function buildBackgroundSpatialSyncMessages(options: {
+  previousSpatialSummary: string | null;
+  location: string | null;
+  latestPlayerAction: string | null;
+  assistantReply: string;
+  userName: string;
+  characterName: string;
+}): LlmMessageLike[] {
+  const system = [
+    "You are LumiWorld's physical-space continuity tracker.",
+    "Update only what physically changed in the latest assistant reply (room layout/zones, character positions, postures, orientation/proximity, held items, and key prop locations).",
+    "Do not invent movements that did not happen. Preserve unmentioned characters and items by omitting them.",
+    'Return ONLY valid JSON: {"spatial_patch":{"layout_notes":"optional","zones_add":["..."],"zones_replace":["optional if moved to a new room"],"actors_upsert":[{"name":"...","zone":"...","posture":"...","orientation":"...","holding":"..."}],"actors_remove":["..."],"objects_upsert":[{"name":"...","zone":"...","state":"..."}],"objects_remove":["..."]}} or {"spatial_patch":null} if nothing physically changed.',
+  ].join("\n");
+  const parts: string[] = [
+    `Player character: ${options.userName} | Active character: ${options.characterName}`,
+    options.location ? `Current setting: ${options.location}` : "",
+    options.previousSpatialSummary
+      ? `Previous physical space:\n${options.previousSpatialSummary}`
+      : "Previous physical space: (none tracked yet)",
+    options.latestPlayerAction ? `Triggering player message:\n${options.latestPlayerAction.slice(0, 2000)}` : "",
+    `Latest assistant reply:\n${options.assistantReply.slice(0, 3500)}`,
+    "Extract only factual physical-space changes from the latest exchange as JSON.",
+  ].filter(Boolean);
+  return [
+    { role: "system", content: system },
+    { role: "user", content: parts.join("\n\n") },
+  ];
 }
 
 export function parseControllerStatePatchFromResponse(response: unknown): DirectorStatePatch | null {
@@ -1897,14 +2067,24 @@ export function insertInjectedDirective<T extends { role: MessageRole }>(
   return { messages: next, insertedIndex: insertAt };
 }
 
-export function buildInjectedDirective(directive: string): string {
-  return [
+export function buildInjectedDirective(directive: string, spatialBlock?: string | null): string {
+  const parts = [
     "[LumiWorld Director]",
     "Use this private world-state directive to guide the next visible reply. Do not mention LumiWorld, the controller, or this note.",
     "The saved chat history is authoritative for the current scene and completed player actions. Treat this note as a suggestion only where it agrees with that history. Do not change the player's actor, target, objects, or completed outcome, and do not import a different scene from character background or an opening message.",
     "",
     directive.trim(),
-  ].join("\n");
+  ];
+  const spatial = typeof spatialBlock === "string" ? spatialBlock.trim() : "";
+  if (spatial) {
+    parts.push(
+      "",
+      "[Physical Space & Blocking]",
+      "Treat these tracked physical positions, postures, orientations, and prop locations as current spatial truth unless a character explicitly moves or acts to change them:",
+      spatial,
+    );
+  }
+  return parts.join("\n");
 }
 
 export function makeDirectivePreview(directive: string | null | undefined, maxChars = 360): string | null {

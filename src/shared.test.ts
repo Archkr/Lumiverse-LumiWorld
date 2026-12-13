@@ -10,6 +10,7 @@ import {
   PRE_CONTEXT_DEFAULT_USER_TEMPLATE,
   PRE_REBRAND_DEFAULT_SYSTEM_TEMPLATE,
   appendRunLog,
+  buildBackgroundSpatialSyncMessages,
   buildControllerMessages,
   chatNotesPath,
   currentUserContextMessages,
@@ -26,6 +27,7 @@ import {
   parseControllerOutputFromResponse,
   parseControllerStatePatch,
   parseControllerThreadLabelFromResponse,
+  parseSpatialPatch,
   resolveControllerTarget,
   resolveWorldInfoContextMessages,
   extractActivatedWorldInfoEntries,
@@ -847,5 +849,48 @@ describe("v0.6 cache-friendly injection, structured state_patch, and chat notes"
     expect(synced.injectionPosition).toBe("depth");
     expect(synced.injectionDepth).toBe(3);
     expect(synced.cadenceEveryNTurns).toBe(4);
+  });
+
+  test("parses spatial_patch (nested and top-level), bundles spatial continuity, and builds background sync prompt", () => {
+    const nested = parseControllerStatePatch(JSON.stringify({
+      director_note: "Keep tension tight.",
+      state_patch: {
+        location: "Dim Study",
+        space: {
+          layout_notes: "Desk faces the locked doorway.",
+          zones_add: ["Oak Desk", "Doorway"],
+          actors_upsert: [
+            { name: "Ada", zone: "Oak Desk", posture: "sitting on edge", orientation: "facing door", holding: "letter" },
+          ],
+          objects_upsert: [{ name: "Brass Lantern", zone: "Oak Desk", state: "lit" }],
+        },
+      },
+    }));
+    expect(nested?.space?.layoutNotes).toBe("Desk faces the locked doorway.");
+    expect(nested?.space?.actorsUpsert?.[0]).toEqual({
+      name: "Ada", zone: "Oak Desk", posture: "sitting on edge", orientation: "facing door", holding: "letter",
+    });
+    expect(nested?.space?.objectsUpsert?.[0]).toEqual({ name: "Brass Lantern", zone: "Oak Desk", state: "lit" });
+
+    const topLevel = parseSpatialPatch(JSON.stringify({
+      spatial_patch: { actors_upsert: [{ name: "Alex", zone: "Doorway", posture: "standing rigid" }] },
+    }));
+    expect(topLevel?.actorsUpsert?.[0]?.zone).toBe("Doorway");
+
+    const bundled = buildInjectedDirective("Have Ada glance at the lock.", "- Oak Desk: Ada (sitting on edge)");
+    expect(bundled).toContain("[LumiWorld Director]");
+    expect(bundled).toContain("[Physical Space & Blocking]");
+    expect(bundled).toContain("- Oak Desk: Ada (sitting on edge)");
+
+    const bgMsgs = buildBackgroundSpatialSyncMessages({
+      previousSpatialSummary: "- Doorway: Alex (standing)",
+      location: "Dim Study",
+      latestPlayerAction: "I sit on the sofa.",
+      assistantReply: "Ada walks over to the sofa and kneels beside you.",
+      userName: "Alex",
+      characterName: "Ada",
+    });
+    expect(bgMsgs).toHaveLength(2);
+    expect(bgMsgs[1]!.content).toContain("Ada walks over to the sofa");
   });
 });
