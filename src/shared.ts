@@ -12,10 +12,89 @@ export const VISIBLE_GENERATION_TYPES = [
 export type LumiWorldGenerationType = (typeof VISIBLE_GENERATION_TYPES)[number];
 export type MessageRole = "system" | "user" | "assistant";
 
+export const INJECTION_POSITIONS = [
+  "before_last_user",
+  "after_chat_history",
+  "depth",
+  "top",
+] as const;
+export type InjectionPosition = (typeof INJECTION_POSITIONS)[number];
+
+export const INJECTION_ROLES = ["system", "user"] as const;
+export type InjectionRole = (typeof INJECTION_ROLES)[number];
+
+export type JevPresetId = "core" | "lite" | "strict" | "storyteller";
+
+export type LiveTurnStage = "gating" | "directing" | "verifying" | "repairing" | "idle";
+
+export interface LiveTurnPhase {
+  chatId: string | null;
+  stage: LiveTurnStage;
+  detail: string;
+  startedAt: number;
+}
+
+export interface ChatNotesState {
+  chatNotes: string;
+  oneShotNote: string;
+  forceNextTurn: boolean;
+  turnsSinceDirector: number;
+  updatedAt: number;
+}
+
+export const DEFAULT_CHAT_NOTES: ChatNotesState = {
+  chatNotes: "",
+  oneShotNote: "",
+  forceNextTurn: false,
+  turnsSinceDirector: 0,
+  updatedAt: 0,
+};
+
+export interface SpatialActorPatch {
+  name: string;
+  zone?: string;
+  posture?: string;
+  orientation?: string;
+  holding?: string;
+}
+
+export interface SpatialObjectPatch {
+  name: string;
+  zone?: string;
+  state?: string;
+}
+
+export interface SpatialPatch {
+  layoutNotes?: string | null;
+  zonesAdd?: string[];
+  zonesRemove?: string[];
+  zonesReplace?: string[];
+  actorsUpsert?: SpatialActorPatch[];
+  actorsRemove?: string[];
+  objectsUpsert?: SpatialObjectPatch[];
+  objectsRemove?: string[];
+}
+
+export interface DirectorStatePatch {
+  location?: string | null;
+  dangerDelta?: number;
+  tensionDelta?: number;
+  charactersAdd?: string[];
+  charactersRemove?: string[];
+  hookAdd?: string;
+  hookResolve?: string;
+  pressureAdd?: string;
+  pressureResolve?: string;
+  relationshipDelta?: { character: string; delta: number };
+  clockAdvanceMinutes?: number;
+  space?: SpatialPatch;
+}
+
 export type LlmMessagePartLike =
   | { type: "text"; text: string }
   | { type: "image"; data?: string; mime_type?: string }
   | { type: "audio"; data?: string; mime_type?: string }
+  | { type: "video"; data?: string; mime_type?: string }
   | { type: "tool_use"; id?: string; name?: string; input?: Record<string, unknown> }
   | { type: "tool_result"; tool_use_id?: string; content?: string; is_error?: boolean };
 
@@ -42,6 +121,7 @@ export interface LumiWorldSettings {
   maxInputChars: number;
   historyMessageLimit: number;
   includeWorldInfoEntries: boolean;
+  includeChatMemories: boolean;
   includeUserPersona: boolean;
   includeCharacter: boolean;
   generationTypes: LumiWorldGenerationType[];
@@ -51,6 +131,16 @@ export interface LumiWorldSettings {
   activePromptPresetId: string;
   promptPresets: PromptPreset[];
   runLogLimit: number;
+  injectionPosition: InjectionPosition;
+  injectionDepth: number;
+  injectionRole: InjectionRole;
+  cadenceEveryNTurns: number;
+  showLivePhasePill: boolean;
+  worldStateEnabled: boolean;
+  injectWorldStateToDirector: boolean;
+  spatialTrackingEnabled: boolean;
+  injectSpatialInDirectorBlock: boolean;
+  backgroundSpatialSync: boolean;
   jev: JevSettings;
 }
 
@@ -84,6 +174,7 @@ export interface JevSettings {
   includeCharacter: boolean;
   includeUserPersona: boolean;
   includeWorldInfoEntries: boolean;
+  includeChatMemories: boolean;
   /** Blank uses the selected Decision connection's saved model. */
   model: string;
   timeoutMs: number;
@@ -103,6 +194,7 @@ export const DEFAULT_JEV_SETTINGS: JevSettings = {
   includeCharacter: true,
   includeUserPersona: true,
   includeWorldInfoEntries: false,
+  includeChatMemories: false,
   model: "",
   timeoutMs: DEFAULT_JEV_TIMEOUT_MS,
   maxStateChars: DEFAULT_JEV_STATE_CHARS,
@@ -327,6 +419,8 @@ export interface RunLogEntry {
   worldInfoFetchedCount?: number | null;
   worldInfoFallbackTaggedCount?: number | null;
   worldInfoFetchError?: string | null;
+  injectionPosition?: InjectionPosition | null;
+  injectionIndex?: number | null;
   /** Jev gate diagnostics for this turn. Absent when Jev was not consulted. */
   jev?: JevTurnDiagnostics | null;
   /** Full text for the latest turn only; older run entries retain summaries. */
@@ -577,6 +671,7 @@ export const DEFAULT_SETTINGS: LumiWorldSettings = {
   maxInputChars: 60000,
   historyMessageLimit: DEFAULT_HISTORY_MESSAGE_LIMIT,
   includeWorldInfoEntries: false,
+  includeChatMemories: false,
   includeUserPersona: true,
   includeCharacter: true,
   generationTypes: [...VISIBLE_GENERATION_TYPES],
@@ -586,6 +681,16 @@ export const DEFAULT_SETTINGS: LumiWorldSettings = {
   activePromptPresetId: BUILTIN_PROMPT_PRESET_ID,
   promptPresets: [],
   runLogLimit: DEFAULT_RUN_LOG_LIMIT,
+  injectionPosition: "before_last_user",
+  injectionDepth: 1,
+  injectionRole: "system",
+  cadenceEveryNTurns: 1,
+  showLivePhasePill: true,
+  worldStateEnabled: true,
+  injectWorldStateToDirector: true,
+  spatialTrackingEnabled: true,
+  injectSpatialInDirectorBlock: true,
+  backgroundSpatialSync: false,
   jev: { ...DEFAULT_JEV_SETTINGS },
 };
 
@@ -667,6 +772,7 @@ export function normalizeJevSettings(
     includeCharacter: typeof obj.includeCharacter === "boolean" ? obj.includeCharacter : legacyContext.includeCharacter,
     includeUserPersona: typeof obj.includeUserPersona === "boolean" ? obj.includeUserPersona : legacyContext.includeUserPersona,
     includeWorldInfoEntries: typeof obj.includeWorldInfoEntries === "boolean" ? obj.includeWorldInfoEntries : legacyContext.includeWorldInfoEntries,
+    includeChatMemories: typeof obj.includeChatMemories === "boolean" ? obj.includeChatMemories : DEFAULT_JEV_SETTINGS.includeChatMemories,
     model: legacyProviderSettings ? "" : cleanString(obj.model),
     timeoutMs: integerInRange(obj.timeoutMs, DEFAULT_JEV_SETTINGS.timeoutMs, MIN_JEV_TIMEOUT_MS, MAX_JEV_TIMEOUT_MS),
     maxStateChars: integerInRange(obj.maxStateChars, DEFAULT_JEV_SETTINGS.maxStateChars, MIN_JEV_STATE_CHARS, MAX_JEV_STATE_CHARS),
@@ -881,6 +987,7 @@ export function summarizeJevDiagnostics(diagnostics: JevTurnDiagnostics | null |
 export function normalizeSettings(value: unknown): LumiWorldSettings {
   const obj = asRecord(value);
   const includeWorldInfoEntries = typeof obj.includeWorldInfoEntries === "boolean" ? obj.includeWorldInfoEntries : DEFAULT_SETTINGS.includeWorldInfoEntries;
+  const includeChatMemories = typeof obj.includeChatMemories === "boolean" ? obj.includeChatMemories : DEFAULT_SETTINGS.includeChatMemories;
   const includeUserPersona = typeof obj.includeUserPersona === "boolean" ? obj.includeUserPersona : DEFAULT_SETTINGS.includeUserPersona;
   const includeCharacter = typeof obj.includeCharacter === "boolean" ? obj.includeCharacter : DEFAULT_SETTINGS.includeCharacter;
   const storedSystemTemplate = cleanString(obj.systemTemplate, DEFAULT_SYSTEM_TEMPLATE);
@@ -933,6 +1040,22 @@ export function normalizeSettings(value: unknown): LumiWorldSettings {
   const systemTemplate = selectedPreset?.systemTemplate ?? DEFAULT_SYSTEM_TEMPLATE;
   const userTemplate = selectedPreset?.userTemplate ?? DEFAULT_USER_TEMPLATE;
 
+  const jev = normalizeJevSettings(obj.jev, obj.jev && typeof obj.jev === "object"
+    ? { includeWorldInfoEntries, includeUserPersona, includeCharacter }
+    : DEFAULT_SETTINGS);
+  const worldStateEnabled = typeof obj.worldStateEnabled === "boolean"
+    ? obj.worldStateEnabled
+    : jev.worldStateEnabled;
+  jev.worldStateEnabled = worldStateEnabled;
+  const rawInjectionPosition = cleanString(obj.injectionPosition) as InjectionPosition;
+  const injectionPosition: InjectionPosition = INJECTION_POSITIONS.includes(rawInjectionPosition)
+    ? rawInjectionPosition
+    : DEFAULT_SETTINGS.injectionPosition;
+  const rawInjectionRole = cleanString(obj.injectionRole) as InjectionRole;
+  const injectionRole: InjectionRole = INJECTION_ROLES.includes(rawInjectionRole)
+    ? rawInjectionRole
+    : DEFAULT_SETTINGS.injectionRole;
+
   return {
     enabled: typeof obj.enabled === "boolean" ? obj.enabled : DEFAULT_SETTINGS.enabled,
     connectionId: cleanNullableString(obj.connectionId),
@@ -944,6 +1067,7 @@ export function normalizeSettings(value: unknown): LumiWorldSettings {
     maxInputChars: integerInRange(obj.maxInputChars, DEFAULT_SETTINGS.maxInputChars, 4000, 500000),
     historyMessageLimit: integerInRange(obj.historyMessageLimit, DEFAULT_SETTINGS.historyMessageLimit, 0, MAX_CHAT_HISTORY_MESSAGES),
     includeWorldInfoEntries,
+    includeChatMemories,
     includeUserPersona,
     includeCharacter,
     generationTypes: normalizeGenerationTypes(obj.generationTypes),
@@ -953,9 +1077,41 @@ export function normalizeSettings(value: unknown): LumiWorldSettings {
     activePromptPresetId,
     promptPresets,
     runLogLimit: integerInRange(obj.runLogLimit, DEFAULT_SETTINGS.runLogLimit, 0, 50),
-    jev: normalizeJevSettings(obj.jev, obj.jev && typeof obj.jev === "object"
-      ? { includeWorldInfoEntries, includeUserPersona, includeCharacter }
-      : DEFAULT_SETTINGS),
+    injectionPosition,
+    injectionDepth: integerInRange(obj.injectionDepth, DEFAULT_SETTINGS.injectionDepth, 0, 12),
+    injectionRole,
+    cadenceEveryNTurns: integerInRange(obj.cadenceEveryNTurns, DEFAULT_SETTINGS.cadenceEveryNTurns, 1, 10),
+    showLivePhasePill: typeof obj.showLivePhasePill === "boolean" ? obj.showLivePhasePill : DEFAULT_SETTINGS.showLivePhasePill,
+    worldStateEnabled,
+    injectWorldStateToDirector: typeof obj.injectWorldStateToDirector === "boolean"
+      ? obj.injectWorldStateToDirector
+      : DEFAULT_SETTINGS.injectWorldStateToDirector,
+    spatialTrackingEnabled: typeof obj.spatialTrackingEnabled === "boolean"
+      ? obj.spatialTrackingEnabled
+      : DEFAULT_SETTINGS.spatialTrackingEnabled,
+    injectSpatialInDirectorBlock: typeof obj.injectSpatialInDirectorBlock === "boolean"
+      ? obj.injectSpatialInDirectorBlock
+      : DEFAULT_SETTINGS.injectSpatialInDirectorBlock,
+    backgroundSpatialSync: typeof obj.backgroundSpatialSync === "boolean"
+      ? obj.backgroundSpatialSync
+      : DEFAULT_SETTINGS.backgroundSpatialSync,
+    jev,
+  };
+}
+
+export function chatNotesPath(chatId: string): string {
+  const safe = chatId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "unscoped";
+  return `chats/${safe}/notes.json`;
+}
+
+export function normalizeChatNotes(value: unknown): ChatNotesState {
+  const obj = asRecord(value);
+  return {
+    chatNotes: cleanString(obj.chatNotes),
+    oneShotNote: cleanString(obj.oneShotNote),
+    forceNextTurn: obj.forceNextTurn === true,
+    turnsSinceDirector: integerInRange(obj.turnsSinceDirector, 0, 0, 1000),
+    updatedAt: Number.isFinite(Number(obj.updatedAt)) ? Number(obj.updatedAt) : 0,
   };
 }
 
@@ -987,6 +1143,10 @@ export function normalizeRunLog(value: unknown, limit = DEFAULT_RUN_LOG_LIMIT): 
         worldInfoFetchedCount: obj.worldInfoFetchedCount == null ? null : integerInRange(obj.worldInfoFetchedCount, 0, 0, Number.MAX_SAFE_INTEGER),
         worldInfoFallbackTaggedCount: obj.worldInfoFallbackTaggedCount == null ? null : integerInRange(obj.worldInfoFallbackTaggedCount, 0, 0, Number.MAX_SAFE_INTEGER),
         worldInfoFetchError: cleanNullableString(obj.worldInfoFetchError),
+        injectionPosition: INJECTION_POSITIONS.includes(cleanString(obj.injectionPosition) as InjectionPosition)
+          ? (cleanString(obj.injectionPosition) as InjectionPosition)
+          : null,
+        injectionIndex: obj.injectionIndex == null ? null : integerInRange(obj.injectionIndex, 0, 0, Number.MAX_SAFE_INTEGER),
         jev: normalizeJevTurnDiagnostics(obj.jev),
         trace: normalizeTurnTrace(obj.trace),
       };
@@ -1053,6 +1213,8 @@ export function serializeMessageContent(content: LlmMessageLike["content"]): str
           return `[image:${part.mime_type || "unknown"}]`;
         case "audio":
           return `[audio:${part.mime_type || "unknown"}]`;
+        case "video":
+          return `[video:${part.mime_type || "unknown"}]`;
         case "tool_use":
           return `[tool_use:${part.name || "tool"} ${safeJson(part.input || {})}]`;
         case "tool_result":
@@ -1215,21 +1377,30 @@ export async function resolveWorldInfoContextMessages(options: {
   const fetchedMessages: LlmMessageLike[] = [];
   const seenContent = new Set<string>();
   if (options.canFetchWorldBooks && options.fetchEntry && activated.length > 0) {
-    for (const entrySummary of activated) {
-      try {
-        const entry = await options.fetchEntry(entrySummary.id);
-        const content = typeof entry?.content === "string" ? resolveIdentityMacros(entry.content, options.identity).trim() : "";
-        if (!entry || !content || seenContent.has(content)) continue;
-        seenContent.add(content);
-        const message = makeControllerContextMessage(
-          makeWorldInfoLabel(entry, entrySummary, fetchedMessages.length),
-          content,
-          normalizeRole(entry.role),
-        );
-        if (message) fetchedMessages.push(message);
-      } catch (error) {
-        fetchErrors.push(errorMessage(error));
+    const settled = await Promise.all(
+      activated.map(async (entrySummary) => {
+        try {
+          const entry = await options.fetchEntry!(entrySummary.id);
+          return { entrySummary, entry, error: null as string | null };
+        } catch (error) {
+          return { entrySummary, entry: null, error: errorMessage(error) };
+        }
+      }),
+    );
+    for (const { entrySummary, entry, error } of settled) {
+      if (error) {
+        fetchErrors.push(error);
+        continue;
       }
+      const content = typeof entry?.content === "string" ? resolveIdentityMacros(entry.content, options.identity).trim() : "";
+      if (!entry || !content || seenContent.has(content)) continue;
+      seenContent.add(content);
+      const message = makeControllerContextMessage(
+        makeWorldInfoLabel(entry, entrySummary, fetchedMessages.length),
+        content,
+        normalizeRole(entry.role),
+      );
+      if (message) fetchedMessages.push(message);
     }
   }
 
@@ -1358,13 +1529,25 @@ export function buildControllerMessages(
   settings: LumiWorldSettings,
   snapshot: PromptSnapshot,
   context: Omit<ControllerTemplateContext, "prompt" | "maxDirectiveChars" | "timestamp" | "additionalNotes" | "user" | "char"> &
-    Partial<Pick<ControllerTemplateContext, "timestamp" | "user" | "char">>,
+    Partial<Pick<ControllerTemplateContext, "timestamp" | "user" | "char">> & {
+      chatNotes?: string | null;
+      oneShotNote?: string | null;
+      rejectedSwipe?: string | null;
+      regenFeedback?: string | null;
+      worldStateEnabled?: boolean;
+      spatialTrackingEnabled?: boolean;
+      worldLocationMissing?: boolean;
+    },
 ): LlmMessageLike[] {
   const identity = normalizeIdentityMacros({
     userName: context.user,
     characterName: context.char,
   });
-  const additionalNotes = resolveIdentityMacros(settings.additionalNotes, identity).trim();
+  const globalNotes = resolveIdentityMacros(settings.additionalNotes, identity).trim();
+  const chatNotes = resolveIdentityMacros(context.chatNotes ?? "", identity).trim();
+  const oneShotNote = resolveIdentityMacros(context.oneShotNote ?? "", identity).trim();
+  const includeStatePatchSchema = context.worldStateEnabled ?? settings.worldStateEnabled;
+  const includeSpatialSchema = includeStatePatchSchema && (context.spatialTrackingEnabled ?? settings.spatialTrackingEnabled);
   const vars: ControllerTemplateContext = {
     prompt: snapshot.prompt,
     generationType: context.generationType,
@@ -1377,17 +1560,46 @@ export function buildControllerMessages(
     user: identity.userName,
     char: identity.characterName,
   };
-  const renderedSystem = [
+  const systemParts = [
     renderTemplate(settings.systemTemplate, vars),
     "Current-scene authority: Only marked chat history establishes what has happened, where the scene is, and who is present. Character, persona, and World Info context are background reference, not a record of current events. Derived scene state is advisory and must yield to the chat if stale. The latest completed player chat action already happened exactly as written: preserve its actor, target, objects, and outcome. Start after that action; never rewind it, redirect it to another target, or give its objects to another character without a new on-scene event. If other context conflicts with chat, follow the chat.",
-  ].join("\n\n");
+  ];
+  if (includeStatePatchSchema) {
+    const locationCue = context.worldLocationMissing
+      ? ' Current Scene State has no location set yet — populate "location" in state_patch with the current setting established in chat history.'
+      : "";
+    systemParts.push(
+      `Optional scene-state ledger update: when returning JSON, you may also include an optional "state_patch" object with any fields that changed or are not yet recorded in Scene State: {"location":"current place or new location","danger_delta":-1|0|1,"tension_delta":-2..2,"characters_add":["NPC"],"characters_remove":["NPC"],"hook_add":"optional short open hook","hook_resolve":"optional resolved hook","pressure_add":"optional offscreen pressure","pressure_resolve":"optional resolved pressure","relationship_delta":{"character":"NPC","delta":-2..2},"clock_advance_minutes":0}. Always include "location" if no location is recorded yet or when the scene moves to a new place; omit other unchanged fields.${locationCue}`,
+    );
+  }
+  if (includeSpatialSchema) {
+    systemParts.push(
+      `Optional physical-space reconciliation: when returning JSON, you may also include a top-level "spatial_patch" object (or "state_patch.space") reconciling any room layout, character positions, postures, facing/proximity, or held items established in the latest assistant reply and latest player action (including ${identity.userName}): {"layout_notes":"room geometry/exits/barriers","zones_add":["desk","doorway"],"zones_replace":["optional new room zones when moving rooms"],"actors_upsert":[{"name":"Character","zone":"desk","posture":"sitting on edge","orientation":"facing ${identity.userName} across room","holding":"lantern"}],"actors_remove":["Departed NPC"],"objects_upsert":[{"name":"brass lantern","zone":"desk","state":"lit"}],"objects_remove":["removed prop"]}. Only include fields that changed or were newly established; never teleport a character who did not move. Make sure every JSON brace and bracket is closed.`,
+    );
+  }
+  const renderedSystem = systemParts.join("\n\n");
   const renderedUser = renderTemplate(settings.userTemplate, vars);
   const messages: LlmMessageLike[] = [{ role: "system", content: renderedSystem }];
-  if (additionalNotes) {
+  const noteSections: string[] = [];
+  if (globalNotes) noteSections.push(`Global notes:\n${globalNotes}`);
+  if (chatNotes) noteSections.push(`Chat notes:\n${chatNotes}`);
+  if (oneShotNote) noteSections.push(`One-shot next-turn guidance (highest priority for this reply):\n${oneShotNote}`);
+  if (noteSections.length) {
     messages.push({
       role: "system",
-      content: ["Additional LumiWorld controller notes:", additionalNotes].join("\n"),
+      content: [
+        "Additional LumiWorld controller notes:",
+        noteSections.length === 1 && globalNotes && !chatNotes && !oneShotNote ? globalNotes : noteSections.join("\n\n"),
+      ].join("\n"),
     });
+  }
+  const rejectedSwipe = typeof context.rejectedSwipe === "string" ? context.rejectedSwipe.trim() : "";
+  const regenFeedback = typeof context.regenFeedback === "string" ? context.regenFeedback.trim() : "";
+  if (rejectedSwipe || regenFeedback) {
+    const revisionParts = ["Regeneration / swipe steering:"];
+    if (regenFeedback) revisionParts.push(`User regeneration feedback (follow closely):\n${regenFeedback.slice(0, 1500)}`);
+    if (rejectedSwipe) revisionParts.push(`Previous rejected reply (steer toward a meaningfully different beat instead of repeating it):\n${rejectedSwipe.slice(0, 2000)}`);
+    messages.push({ role: "system", content: revisionParts.join("\n\n") });
   }
   messages.push({ role: "user", content: renderedUser });
   return messages;
@@ -1396,12 +1608,78 @@ export function buildControllerMessages(
 function stripCodeFence(value: string): string {
   const trimmed = value.trim();
   const match = trimmed.match(/^```(?:json|text)?\s*([\s\S]*?)\s*```$/i);
-  return (match ? match[1] : trimmed).trim();
+  if (match) return match[1]!.trim();
+  // Also unwrap an opening fence whose closing ``` was truncated by the model.
+  const openOnly = trimmed.match(/^```(?:json|text)?\s*([\s\S]*)$/i);
+  return (openOnly ? openOnly[1]! : trimmed).trim();
 }
 
 function extractFirstCodeFence(value: string): string | null {
   const match = value.match(/```(?:json|text)?\s*([\s\S]*?)\s*```/i);
   return match ? match[1].trim() : null;
+}
+
+/**
+ * Recovers JSON objects that are valid except for trailing commas or missing
+ * closing brackets/braces (a common LLM error on nested `state_patch` payloads).
+ */
+function tryRepairJsonObject(text: string): unknown | null {
+  const start = text.indexOf("{");
+  if (start === -1) return null;
+  const slice = text.slice(start).trim();
+  if (!slice.startsWith("{")) return null;
+
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let lastBalancedEnd = -1;
+
+  for (let i = 0; i < slice.length; i += 1) {
+    const ch = slice[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      stack.push("}");
+    } else if (ch === "[") {
+      stack.push("]");
+    } else if (ch === "}" || ch === "]") {
+      if (stack.length && stack[stack.length - 1] === ch) {
+        stack.pop();
+        if (stack.length === 0) {
+          lastBalancedEnd = i + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  const candidate = lastBalancedEnd > 0
+    ? slice.slice(0, lastBalancedEnd)
+    : (() => {
+      let repaired = slice;
+      if (inString) repaired += '"';
+      repaired = repaired.replace(/,\s*$/, "");
+      while (stack.length) repaired += stack.pop()!;
+      return repaired;
+    })();
+
+  const cleaned = candidate.replace(/,\s*([}\]])/g, "$1");
+  try {
+    const parsed = JSON.parse(cleaned);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function findJsonObject(value: string): unknown | null {
@@ -1410,12 +1688,14 @@ function findJsonObject(value: string): unknown | null {
     return JSON.parse(stripped);
   } catch {
     const match = stripped.match(/\{[\s\S]*\}/);
-    if (!match) return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch {
-      return null;
+    if (match) {
+      try {
+        return JSON.parse(match[0]);
+      } catch {
+        // Fall through to balanced-delimiter repair.
+      }
     }
+    return tryRepairJsonObject(stripped);
   }
 }
 
@@ -1591,14 +1871,310 @@ export function parseControllerThreadLabelFromResponse(response: unknown): strin
   return typeof label === "string" ? label : null;
 }
 
-export function buildInjectedDirective(directive: string): string {
+function cleanShortPatchText(value: unknown, maxChars = 140): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.replace(/\s+/g, " ").trim().slice(0, maxChars);
+  return text || undefined;
+}
+
+function cleanPatchStringList(value: unknown, limit = 8): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value
+    .map((entry) => cleanShortPatchText(entry, 80))
+    .filter((entry): entry is string => Boolean(entry));
+  return items.length ? [...new Set(items)].slice(0, limit) : undefined;
+}
+
+function cleanPatchInt(value: unknown, min: number, max: number): number | undefined {
+  if (value == null || value === "") return undefined;
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return undefined;
+  const rounded = Math.round(n);
+  return Math.min(max, Math.max(min, rounded));
+}
+
+/** Parses a structured spatial blocking patch from an object candidate. */
+export function parseSpatialPatchObject(candidate: unknown): SpatialPatch | null {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+  const obj = candidate as Record<string, unknown>;
+  const patch: SpatialPatch = {};
+
+  if (obj.layout_notes === null || obj.layoutNotes === null) {
+    patch.layoutNotes = null;
+  } else {
+    const notes = cleanShortPatchText(obj.layout_notes ?? obj.layoutNotes, 280);
+    if (notes) patch.layoutNotes = notes;
+  }
+
+  const zonesAdd = cleanPatchStringList(obj.zones_add ?? obj.zonesAdd, 10);
+  if (zonesAdd) patch.zonesAdd = zonesAdd;
+  const zonesRemove = cleanPatchStringList(obj.zones_remove ?? obj.zonesRemove, 10);
+  if (zonesRemove) patch.zonesRemove = zonesRemove;
+  const zonesReplace = cleanPatchStringList(obj.zones_replace ?? obj.zonesReplace, 10);
+  if (zonesReplace) patch.zonesReplace = zonesReplace;
+
+  const rawActors = obj.actors_upsert ?? obj.actorsUpsert ?? obj.actors;
+  if (Array.isArray(rawActors)) {
+    const actors: SpatialActorPatch[] = [];
+    for (const item of rawActors) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const name = cleanShortPatchText(rec.name, 80);
+      if (!name) continue;
+      const entry: SpatialActorPatch = { name };
+      const zone = cleanShortPatchText(rec.zone ?? rec.position ?? rec.location, 80);
+      if (zone !== undefined) entry.zone = zone;
+      const posture = cleanShortPatchText(rec.posture ?? rec.stance, 140);
+      if (posture !== undefined) entry.posture = posture;
+      const orientation = cleanShortPatchText(rec.orientation ?? rec.facing ?? rec.proximity, 140);
+      if (orientation !== undefined) entry.orientation = orientation;
+      const rawHolding = rec.holding ?? rec.contact ?? rec.carrying;
+      if (typeof rawHolding === "string") {
+        const cleanedHolding = rawHolding.replace(/\s+/g, " ").trim().slice(0, 120);
+        entry.holding = /^none$/i.test(cleanedHolding) ? "" : cleanedHolding;
+      }
+      actors.push(entry);
+      if (actors.length >= 16) break;
+    }
+    if (actors.length) patch.actorsUpsert = actors;
+  }
+
+  const actorsRemove = cleanPatchStringList(obj.actors_remove ?? obj.actorsRemove, 10);
+  if (actorsRemove) patch.actorsRemove = actorsRemove;
+
+  const rawObjects = obj.objects_upsert ?? obj.objectsUpsert ?? obj.objects;
+  if (Array.isArray(rawObjects)) {
+    const objects: SpatialObjectPatch[] = [];
+    for (const item of rawObjects) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const name = cleanShortPatchText(rec.name, 80);
+      if (!name) continue;
+      const entry: SpatialObjectPatch = { name };
+      const zone = cleanShortPatchText(rec.zone ?? rec.location, 80);
+      if (zone !== undefined) entry.zone = zone;
+      const state = cleanShortPatchText(rec.state ?? rec.status, 120);
+      if (state !== undefined) entry.state = state;
+      objects.push(entry);
+      if (objects.length >= 12) break;
+    }
+    if (objects.length) patch.objectsUpsert = objects;
+  }
+
+  const objectsRemove = cleanPatchStringList(obj.objects_remove ?? obj.objectsRemove, 10);
+  if (objectsRemove) patch.objectsRemove = objectsRemove;
+
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
+/** Parses a `spatial_patch` (top-level or nested in `state_patch.space`) from raw JSON text. */
+export function parseSpatialPatch(raw: unknown): SpatialPatch | null {
+  if (typeof raw !== "string") return null;
+  const parsed = findJsonObject(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const root = parsed as Record<string, unknown>;
+  const statePatch = root.state_patch ?? root.statePatch;
+  const nested = statePatch && typeof statePatch === "object" && !Array.isArray(statePatch)
+    ? (statePatch as Record<string, unknown>).space ?? (statePatch as Record<string, unknown>).spatial_patch ?? (statePatch as Record<string, unknown>).spatialPatch
+    : undefined;
+  return parseSpatialPatchObject(nested ?? root.spatial_patch ?? root.spatialPatch ?? root.space);
+}
+
+/** Parses an optional structured `state_patch` object (and spatial patch) from JSON Director output. */
+export function parseControllerStatePatch(raw: unknown): DirectorStatePatch | null {
+  if (typeof raw !== "string") return null;
+  const parsed = findJsonObject(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const root = parsed as Record<string, unknown>;
+  const candidate = root.state_patch ?? root.statePatch;
+  const obj = candidate && typeof candidate === "object" && !Array.isArray(candidate)
+    ? (candidate as Record<string, unknown>)
+    : {};
+  const patch: DirectorStatePatch = {};
+
+  const rawSpace = obj.space ?? obj.spatial_patch ?? obj.spatialPatch ?? root.spatial_patch ?? root.spatialPatch ?? root.space;
+  const rawSpaceObj = rawSpace && typeof rawSpace === "object" && !Array.isArray(rawSpace)
+    ? (rawSpace as Record<string, unknown>)
+    : null;
+
+  if (obj.location === null) {
+    patch.location = null;
+  } else {
+    const location = cleanShortPatchText(
+      obj.location ?? obj.place ?? obj.setting ?? rawSpaceObj?.location ?? root.location,
+      140,
+    );
+    if (location) patch.location = location;
+  }
+  const dangerDelta = cleanPatchInt(obj.danger_delta ?? obj.dangerDelta, -2, 2);
+  if (dangerDelta !== undefined && dangerDelta !== 0) patch.dangerDelta = dangerDelta;
+  const tensionDelta = cleanPatchInt(obj.tension_delta ?? obj.tensionDelta, -2, 2);
+  if (tensionDelta !== undefined && tensionDelta !== 0) patch.tensionDelta = tensionDelta;
+  const charactersAdd = cleanPatchStringList(obj.characters_add ?? obj.charactersAdd, 8);
+  if (charactersAdd) patch.charactersAdd = charactersAdd;
+  const charactersRemove = cleanPatchStringList(obj.characters_remove ?? obj.charactersRemove, 8);
+  if (charactersRemove) patch.charactersRemove = charactersRemove;
+  const hookAdd = cleanShortPatchText(obj.hook_add ?? obj.hookAdd, 140);
+  if (hookAdd) patch.hookAdd = hookAdd;
+  const hookResolve = cleanShortPatchText(obj.hook_resolve ?? obj.hookResolve, 140);
+  if (hookResolve) patch.hookResolve = hookResolve;
+  const pressureAdd = cleanShortPatchText(obj.pressure_add ?? obj.pressureAdd, 140);
+  if (pressureAdd) patch.pressureAdd = pressureAdd;
+  const pressureResolve = cleanShortPatchText(obj.pressure_resolve ?? obj.pressureResolve, 140);
+  if (pressureResolve) patch.pressureResolve = pressureResolve;
+  const relRaw = obj.relationship_delta ?? obj.relationshipDelta;
+  if (relRaw && typeof relRaw === "object" && !Array.isArray(relRaw)) {
+    const rel = relRaw as Record<string, unknown>;
+    const character = cleanShortPatchText(rel.character, 80);
+    const delta = cleanPatchInt(rel.delta ?? rel.stance, -3, 3);
+    if (character && delta !== undefined && delta !== 0) {
+      patch.relationshipDelta = { character, delta };
+    }
+  }
+  const clockAdvanceMinutes = cleanPatchInt(obj.clock_advance_minutes ?? obj.clockAdvanceMinutes, 0, 10_080);
+  if (clockAdvanceMinutes !== undefined && clockAdvanceMinutes > 0) {
+    patch.clockAdvanceMinutes = clockAdvanceMinutes;
+  }
+  const space = parseSpatialPatchObject(obj.space ?? obj.spatial_patch ?? obj.spatialPatch ?? root.spatial_patch ?? root.spatialPatch);
+  if (space) patch.space = space;
+
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
+export function parseSpatialPatchFromResponse(response: unknown): SpatialPatch | null {
+  return parseSpatialPatch(extractControllerResponseText(response));
+}
+
+/** Builds a lightweight extraction prompt for optional background post-reply spatial sync. */
+export function buildBackgroundSpatialSyncMessages(options: {
+  previousSpatialSummary: string | null;
+  location: string | null;
+  latestPlayerAction: string | null;
+  assistantReply: string;
+  userName: string;
+  characterName: string;
+}): LlmMessageLike[] {
+  const system = [
+    "You are LumiWorld's physical-space continuity tracker.",
+    "Update only what physically changed in the latest assistant reply (room layout/zones, character positions, postures, orientation/proximity, held items, and key prop locations).",
+    "Do not invent movements that did not happen. Preserve unmentioned characters and items by omitting them.",
+    'Return ONLY valid JSON: {"spatial_patch":{"layout_notes":"optional","zones_add":["..."],"zones_replace":["optional if moved to a new room"],"actors_upsert":[{"name":"...","zone":"...","posture":"...","orientation":"...","holding":"..."}],"actors_remove":["..."],"objects_upsert":[{"name":"...","zone":"...","state":"..."}],"objects_remove":["..."]}} or {"spatial_patch":null} if nothing physically changed.',
+  ].join("\n");
+  const parts: string[] = [
+    `Player character: ${options.userName} | Active character: ${options.characterName}`,
+    options.location ? `Current setting: ${options.location}` : "",
+    options.previousSpatialSummary
+      ? `Previous physical space:\n${options.previousSpatialSummary}`
+      : "Previous physical space: (none tracked yet)",
+    options.latestPlayerAction ? `Triggering player message:\n${options.latestPlayerAction.slice(0, 2000)}` : "",
+    `Latest assistant reply:\n${options.assistantReply.slice(0, 3500)}`,
+    "Extract only factual physical-space changes from the latest exchange as JSON.",
+  ].filter(Boolean);
   return [
+    { role: "system", content: system },
+    { role: "user", content: parts.join("\n\n") },
+  ];
+}
+
+export function parseControllerStatePatchFromResponse(response: unknown): DirectorStatePatch | null {
+  return parseControllerStatePatch(extractControllerResponseText(response));
+}
+
+export function parseControllerOutputFromResponse(response: unknown): {
+  directive: string | null;
+  threadLabel: string | null;
+  statePatch: DirectorStatePatch | null;
+} {
+  const raw = extractControllerResponseText(response);
+  return {
+    directive: parseControllerDirective(raw),
+    threadLabel: parseControllerThreadLabelFromResponse(response),
+    statePatch: parseControllerStatePatch(raw),
+  };
+}
+
+/**
+ * Inserts the Director directive at the configured prompt position so prefix
+ * KV caches stay warm and Prompt Breakdown points at the exact inserted index.
+ */
+export function insertInjectedDirective<T extends { role: MessageRole }>(
+  messages: T[],
+  injected: T,
+  options: Pick<LumiWorldSettings, "injectionPosition" | "injectionDepth">,
+): { messages: T[]; insertedIndex: number } {
+  const next = [...messages];
+  if (options.injectionPosition === "top" || next.length === 0) {
+    next.unshift(injected);
+    return { messages: next, insertedIndex: 0 };
+  }
+
+  const historyIndices: number[] = [];
+  for (let i = 0; i < next.length; i += 1) {
+    if (isChatHistoryMessage(next[i] as unknown as LlmMessageLike)) historyIndices.push(i);
+  }
+
+  let insertAt = next.length;
+  if (options.injectionPosition === "before_last_user") {
+    let lastUserHistory = -1;
+    for (let i = next.length - 1; i >= 0; i -= 1) {
+      if (next[i]!.role === "user" && isChatHistoryMessage(next[i] as unknown as LlmMessageLike)) {
+        lastUserHistory = i;
+        break;
+      }
+    }
+    if (lastUserHistory >= 0) {
+      insertAt = lastUserHistory;
+    } else if (historyIndices.length > 0) {
+      insertAt = historyIndices[historyIndices.length - 1]! + 1;
+    } else {
+      let lastUser = -1;
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        if (next[i]!.role === "user") {
+          lastUser = i;
+          break;
+        }
+      }
+      insertAt = lastUser >= 0 ? lastUser : next.length;
+    }
+  } else if (options.injectionPosition === "after_chat_history") {
+    insertAt = historyIndices.length > 0 ? historyIndices[historyIndices.length - 1]! + 1 : next.length;
+  } else if (options.injectionPosition === "depth") {
+    const depth = Math.max(0, Math.min(12, Math.floor(options.injectionDepth || 0)));
+    if (historyIndices.length > 0) {
+      if (depth === 0) {
+        insertAt = historyIndices[historyIndices.length - 1]! + 1;
+      } else if (depth >= historyIndices.length) {
+        insertAt = historyIndices[0]!;
+      } else {
+        insertAt = historyIndices[historyIndices.length - depth]!;
+      }
+    } else {
+      insertAt = Math.max(0, next.length - depth);
+    }
+  }
+
+  next.splice(insertAt, 0, injected);
+  return { messages: next, insertedIndex: insertAt };
+}
+
+export function buildInjectedDirective(directive: string, spatialBlock?: string | null): string {
+  const parts = [
     "[LumiWorld Director]",
     "Use this private world-state directive to guide the next visible reply. Do not mention LumiWorld, the controller, or this note.",
     "The saved chat history is authoritative for the current scene and completed player actions. Treat this note as a suggestion only where it agrees with that history. Do not change the player's actor, target, objects, or completed outcome, and do not import a different scene from character background or an opening message.",
     "",
     directive.trim(),
-  ].join("\n");
+  ];
+  const spatial = typeof spatialBlock === "string" ? spatialBlock.trim() : "";
+  if (spatial) {
+    parts.push(
+      "",
+      "[Physical Space & Blocking]",
+      "Treat these tracked physical positions, postures, orientations, and prop locations as current spatial truth unless a character explicitly moves or acts to change them:",
+      spatial,
+    );
+  }
+  return parts.join("\n");
 }
 
 export function makeDirectivePreview(directive: string | null | undefined, maxChars = 360): string | null {

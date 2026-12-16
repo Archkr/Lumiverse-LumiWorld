@@ -44,6 +44,7 @@ function makeState(patch: Partial<FrontendState> = {}): FrontendState {
 interface Harness {
   root: HTMLElement;
   sent: FrontendToBackend[];
+  drawerOptions: Record<string, any>;
   push: (message: BackendToFrontend) => void;
   /** Flushes the debounced settings save without waiting in real time. */
   advanceSave: () => void;
@@ -83,6 +84,7 @@ function mount(initial: FrontendState, onBadge?: (value: string | null, root: HT
   let onBackendMessage: ((payload: unknown) => void) | null = null;
   const backendHandler = (payload: unknown): void => onBackendMessage?.(payload);
   const mounted: Array<{ destroy(): void }> = [];
+  let drawerOptions: Record<string, any> = {};
 
   const ctx: any = {
     getActiveChat: () => ({ chatId: "chat-1", characterId: null }),
@@ -92,7 +94,10 @@ function mount(initial: FrontendState, onBadge?: (value: string | null, root: HT
     dom: { addStyle: () => () => {} },
     log: { info: () => {}, warn: () => {}, error: () => {} },
     ui: {
-      registerDrawerTab: () => ({ root, setBadge: (value: string | null) => onBadge?.(value, root), destroy: () => {} }),
+      registerDrawerTab: (options: Record<string, any>) => {
+        drawerOptions = options;
+        return { root, setBadge: (value: string | null) => onBadge?.(value, root), destroy: () => {} };
+      },
     },
     components: {
       mountSwitch: (host: HTMLElement, options: { checked: boolean; ariaLabel: string; onChange: (value: boolean) => void }) => {
@@ -114,6 +119,7 @@ function mount(initial: FrontendState, onBadge?: (value: string | null, root: HT
   return {
     root,
     sent,
+    drawerOptions,
     push: backendHandler,
     advanceSave: flushTimers,
     destroy: () => { destroy(); (globalThis as any).setTimeout = realSetTimeout; root.remove(); },
@@ -142,6 +148,7 @@ function expandGate(root: HTMLElement, gateId: string): void {
 
 beforeEach(() => {
   if (!(globalThis as any).document) throw new Error("jsdom did not install a document");
+  document.body.replaceChildren();
   scheduled = [];
 });
 
@@ -241,9 +248,9 @@ describe("Drawer scroll position", () => {
     const host = scrollHost(harness.root);
     const replaceChildren = harness.root.replaceChildren.bind(harness.root);
     harness.root.replaceChildren = (...nodes) => {
-      // The replacement already contains both completed views; it is never an
+      // The replacement already contains all three completed views; it is never an
       // empty shell while the browser calculates the host's scroll range.
-      expect((nodes[0] as HTMLElement).querySelectorAll("[data-lw-view]")).toHaveLength(2);
+      expect((nodes[0] as HTMLElement).querySelectorAll("[data-lw-view]")).toHaveLength(3);
       clampScroll(harness.root);
       replaceChildren(...nodes);
     };
@@ -340,7 +347,6 @@ describe("Drawer scroll position", () => {
 describe("Jev drawer section", () => {
   test("stays collapsed while Jev is disabled", () => {
     const harness = mount(makeState());
-    expect(harness.root.textContent).toContain("Jev decides whether a turn needs the Director");
     expect(harness.root.textContent).toContain("Director-only baseline");
     // The connection card stays collapsed until the feature is switched on.
     expect(labelled(harness.root, "Decision connection")).toBeNull();
@@ -518,12 +524,12 @@ describe("drawer views", () => {
     return [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
   }
 
-  test("registers exactly two views inside the single drawer tab", () => {
+  test("registers three views (World, Director, Jev) inside the single drawer tab", () => {
     const harness = mount(makeState());
     const list = harness.root.querySelector('[role="tablist"]');
     expect(list).not.toBeNull();
-    expect(tabs(harness.root).map((tab) => tab.textContent)).toEqual(["Director", "Jev"]);
-    expect(harness.root.querySelectorAll("[data-lw-view]")).toHaveLength(2);
+    expect(tabs(harness.root).map((tab) => tab.textContent)).toEqual(["World", "Director", "Jev"]);
+    expect(harness.root.querySelectorAll("[data-lw-view]")).toHaveLength(3);
     harness.destroy();
   });
 
@@ -550,19 +556,25 @@ describe("drawer views", () => {
     expect(saved?.type === "save_settings" && saved.settings.strongConnectionId).toBe("conn-2");
     expect(saved?.type === "save_settings" && saved.settings.strongModelOverride).toBe("strong-override");
 
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expandGate(harness.root, "model_route");
     expect(harness.root.querySelector('[data-lw-gate="model_route"]')?.textContent).toContain("Director tab");
     harness.destroy();
   });
 
-  test("opens on Director and switches to Jev on click", () => {
+  test("opens on World and switches to Director and Jev on click", () => {
     const harness = mount(makeState());
     const { director, jev } = views(harness.root);
-    expect(director.hidden).toBe(false);
+    const world = harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!;
+    expect(world.hidden).toBe(false);
+    expect(director.hidden).toBe(true);
     expect(jev.hidden).toBe(true);
 
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
+    expect(views(harness.root).director.hidden).toBe(false);
+    expect(harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!.hidden).toBe(true);
+
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(views(harness.root).director.hidden).toBe(true);
     expect(views(harness.root).jev.hidden).toBe(false);
     harness.destroy();
@@ -571,10 +583,10 @@ describe("drawer views", () => {
   test("keeps exactly one tab selected and focusable", () => {
     const harness = mount(makeState());
     const selected = () => tabs(harness.root).map((tab) => tab.getAttribute("aria-selected"));
-    expect(selected()).toEqual(["true", "false"]);
-    tabs(harness.root)[1]!.click();
-    expect(tabs(harness.root).map((tab) => tab.getAttribute("aria-selected"))).toEqual(["false", "true"]);
-    expect(tabs(harness.root).map((tab) => tab.tabIndex)).toEqual([-1, 0]);
+    expect(selected()).toEqual(["true", "false", "false"]);
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
+    expect(tabs(harness.root).map((tab) => tab.getAttribute("aria-selected"))).toEqual(["false", "false", "true"]);
+    expect(tabs(harness.root).map((tab) => tab.tabIndex)).toEqual([-1, -1, 0]);
     harness.destroy();
   });
 
@@ -582,9 +594,12 @@ describe("drawer views", () => {
     const harness = mount(makeState());
     const first = tabs(harness.root)[0]!;
     first.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-    expect(views(harness.root).jev.hidden).toBe(false);
-    tabs(harness.root)[1]!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
     expect(views(harness.root).director.hidden).toBe(false);
+    tabs(harness.root)[1]!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(views(harness.root).jev.hidden).toBe(false);
+    tabs(harness.root)[2]!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    tabs(harness.root)[1]!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    expect(harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!.hidden).toBe(false);
     harness.destroy();
   });
 
@@ -681,11 +696,15 @@ describe("drawer views", () => {
     const harness = mount(makeState({
       settings: settings({ enabled: true, jev: { ...DEFAULT_SETTINGS.jev, enabled: false } }),
     }));
-    // The header owns one master switch, and it follows the active view.
+    // The header owns one master switch, and it follows the active view (default: World).
+    expect(labelled(harness.root, "Enable World State")).not.toBeNull();
+    expect(labelled(harness.root, "Enable Director")).toBeNull();
+
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     expect(labelled(harness.root, "Enable Director")).not.toBeNull();
     expect(labelled(harness.root, "Enable Jev")).toBeNull();
 
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(labelled(harness.root, "Enable Jev")).not.toBeNull();
     expect(labelled(harness.root, "Enable Director")).toBeNull();
     harness.destroy();
@@ -695,9 +714,10 @@ describe("drawer views", () => {
     const harness = mount(makeState({
       settings: settings({ enabled: true, jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }),
     }));
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     const director = labelled(harness.root, "Enable Director") as HTMLInputElement;
     expect(director.checked).toBe(true);
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     const jev = labelled(harness.root, "Enable Jev") as HTMLInputElement;
     expect(jev.checked).toBe(true);
     harness.destroy();
@@ -705,6 +725,7 @@ describe("drawer views", () => {
 
   test("updates the mounted switch when backend settings change", () => {
     const harness = mount(makeState());
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     expect((labelled(harness.root, "Enable Director") as HTMLInputElement).checked).toBe(false);
     harness.push({ type: "state", state: makeState({ settings: settings({ enabled: true }) }) });
     expect((labelled(harness.root, "Enable Director") as HTMLInputElement).checked).toBe(true);
@@ -725,10 +746,13 @@ describe("drawer views", () => {
       settings: settings({ enabled: true, jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }),
     }));
     const status = () => harness.root.querySelector<HTMLElement>("[data-lw-header-status]")!;
+    // Director has no connection selected yet, so World surfaces that honestly instead of claiming Ready.
+    expect(status().textContent).toBe("Director needs setup");
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     expect(status().textContent).toBe("Setup needed");
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(status().textContent).toBe("Ready");
-    tabs(harness.root)[0]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     expect(status().textContent).toBe("Setup needed");
     harness.destroy();
   });
@@ -759,7 +783,7 @@ describe("drawer views", () => {
   test("keeps one header switch across a view switch and a re-render", () => {
     const state = makeState({ settings: settings({ jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }) });
     const harness = mount(state);
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     harness.push({ type: "state", state });
     expect(harness.root.querySelectorAll(".lw-header")).toHaveLength(1);
     expect(harness.root.querySelectorAll('.lw-header input[type="checkbox"]')).toHaveLength(1);
@@ -770,18 +794,22 @@ describe("drawer views", () => {
   test("re-points the tagline when the view changes", () => {
     const harness = mount(makeState());
     const intro = () => harness.root.querySelector<HTMLElement>("[data-lw-intro]")!;
-    expect(intro().textContent).toContain("private Director note");
-    tabs(harness.root)[1]!.click();
+    expect(intro().textContent).toContain("spatial map");
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
+    expect(intro().textContent).toContain("Director connection");
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(intro().textContent).toContain("Gate the Director");
-    expect(intro().textContent).not.toContain("private Director note");
+    expect(intro().textContent).not.toContain("Director connection");
     harness.destroy();
   });
 
   test("names the header after the active view", () => {
     const harness = mount(makeState());
     const title = () => harness.root.querySelector(".lw-title")!.textContent;
+    expect(title()).toBe("World");
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
     expect(title()).toBe("Director");
-    tabs(harness.root)[1]!.click();
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
     expect(title()).toBe("Jev");
     harness.destroy();
   });
@@ -1228,5 +1256,301 @@ describe("Jev diagnostics panel", () => {
     expect(harness.root.querySelector(".lw-diag")?.textContent).toContain("Real turn note");
     expect(harness.root.querySelector(".lw-diag")?.textContent).not.toContain("test-timeout");
     harness.destroy();
+  });
+});
+
+describe("v0.6 World tab, per-chat notes, injection controls, and Jev presets", () => {
+  test("renders World tab controls and dispatches manual edits, locks, and resets", () => {
+    const harness = mount(makeState({
+      activeChatId: "chat-1",
+      worldCheckpointCount: 2,
+      worldState: {
+        version: 2, turn: 3, location: "Old Pier", danger: 2, tension: 3,
+        characters: ["Ada"], hooks: [{ id: "h1", label: "Locked crate", lastAdvanced: 1, stale: false }],
+        threads: [{ id: "t1", label: "Harbour debt", status: "open", lastAdvanced: 2 }],
+        offscreenPressures: [{ id: "p1", label: "Patrol closing", status: "active", lastAdvanced: 3 }],
+        relationships: [{ character: "Ada", stance: 2, updatedTurn: 2 }],
+        space: { layoutNotes: "", zones: [], actors: [], objects: [] },
+        clockMinutes: 90, lockedFields: {}, updatedAt: 10,
+      },
+    }));
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
+    const worldView = harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!;
+    expect(worldView.hidden).toBe(false);
+    expect(worldView.textContent).toContain("Harbour debt");
+    expect(worldView.textContent).toContain("Patrol closing");
+    expect(worldView.textContent).toContain("+1h 30m");
+
+    worldView.querySelector<HTMLButtonElement>('[data-lw-lock="location"]')!.click();
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.toggleLock?.field === "location" && m.patch.toggleLock.locked)).toBe(true);
+
+    // Two-click reset confirmation when host showConfirm is absent.
+    const resetBtn = worldView.querySelector<HTMLButtonElement>("[data-lw-reset-world]")!;
+    resetBtn.click();
+    worldView.querySelector<HTMLButtonElement>("[data-lw-reset-world]")!.click();
+    expect(harness.sent.some((m) => m.type === "reset_world_state" && m.chatId === "chat-1")).toBe(true);
+    harness.destroy();
+  });
+
+  test("registers the sidebar tab as World with the custom ringed-world icon", () => {
+    const harness = mount(makeState());
+    expect(harness.drawerOptions.shortName).toBe("World");
+    expect(harness.drawerOptions.iconSvg).toContain("<circle");
+    expect(harness.drawerOptions.iconSvg).toContain("rotate(-28 12 12)");
+    expect(harness.root.querySelector(".lw-icon svg circle")).not.toBeNull();
+    harness.destroy();
+  });
+
+  test("saves per-chat notes from World tab, toggles force-next-turn, and applies Jev presets", () => {
+    const harness = mount(makeState({
+      activeChatId: "chat-1",
+      settings: settings({ jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }),
+    }));
+    const worldView = harness.root.querySelector<HTMLElement>('[data-lw-view="world"]')!;
+    const directorView = harness.root.querySelector<HTMLElement>('[data-lw-view="director"]')!;
+    const jevView = harness.root.querySelector<HTMLElement>('[data-lw-view="jev"]')!;
+
+    // Per-chat steering lives on World; spatial tracking toggles live solely on Director (no duplicates).
+    const hasSwitch = (root: HTMLElement, label: string) => [...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+      .some((input) => input.getAttribute("aria-label") === label);
+    expect(hasSwitch(worldView, "Track physical space & postures")).toBe(false);
+    expect(hasSwitch(worldView, "Sync space after each reply (background)")).toBe(false);
+    expect(hasSwitch(directorView, "Track physical space & postures")).toBe(true);
+    expect(hasSwitch(directorView, "Sync space after each reply (background)")).toBe(true);
+
+    // Empty Story Ledger sections start collapsed on World.
+    const worldDetails = [...worldView.querySelectorAll<HTMLDetailsElement>("details.lw-card-details")];
+    expect(worldDetails.length).toBe(5);
+    expect(worldDetails.every((d) => !d.open)).toBe(true);
+
+    const oneShot = worldView.querySelector<HTMLTextAreaElement>("[data-lw-one-shot-note]")!;
+    oneShot.value = "Drop the chandelier";
+    oneShot.dispatchEvent(new dom.window.Event("input"));
+    harness.advanceSave();
+    expect(harness.sent.some((m) => m.type === "save_chat_notes" && m.patch.oneShotNote === "Drop the chandelier")).toBe(true);
+
+    worldView.querySelector<HTMLButtonElement>("[data-lw-force-next]")!.click();
+    expect(harness.sent.some((m) => m.type === "force_next_turn" && m.enabled === true)).toBe(true);
+
+    // Jev puts Last turn -> Quick presets -> Connection & context (collapsed when Ready) -> Decisions.
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-jev")!.click();
+    const jevChildren = [...jevView.children];
+    expect(jevChildren[0]?.textContent).toContain("Last turn");
+    expect(jevChildren[1]?.textContent).toContain("Quick presets");
+    expect(jevChildren[2]?.textContent).toContain("Connection & context");
+    expect((jevChildren[2] as HTMLDetailsElement).open).toBe(false);
+    expect(jevChildren[3]?.textContent).toContain("Decisions");
+
+    jevView.querySelector<HTMLButtonElement>('[data-lw-jev-preset="strict"]')!.click();
+    harness.advanceSave();
+    const save = harness.sent.filter((m) => m.type === "save_settings").at(-1);
+    expect(save?.type === "save_settings" && save.settings.jev?.minConfidence).toBe(0.65);
+    harness.destroy();
+  });
+
+  test("renders the Visual Zone Map in the World tab and dispatches actor moves, locks, and zone additions", () => {
+    const harness = mount(makeState({
+      activeChatId: "chat-1",
+      worldState: {
+        version: 2, turn: 2, location: "Dim Study", danger: 1, tension: 2,
+        characters: ["Ada"], hooks: [], threads: [], offscreenPressures: [], relationships: [],
+        space: {
+          layoutNotes: "Desk faces doorway",
+          zones: ["Oak Desk", "Doorway"],
+          actors: [
+            { id: "actor-ada", name: "Ada", zone: "Oak Desk", posture: "seated", orientation: "facing User", holding: "lantern", updatedTurn: 2 },
+            { id: "actor-user", name: "User", zone: "Doorway", posture: "standing", orientation: "facing Ada", holding: "", updatedTurn: 2 },
+          ],
+          objects: [{ id: "obj-lantern", name: "Brass Lantern", zone: "Oak Desk", state: "lit" }],
+        },
+        clockMinutes: 15, lockedFields: {}, updatedAt: 10,
+      },
+    }));
+    harness.root.querySelector<HTMLButtonElement>("#lw-tab-world")!.click();
+    const map = harness.root.querySelector<HTMLElement>("[data-lw-space-map]")!;
+    expect(map).not.toBeNull();
+    expect(map.querySelectorAll("[data-lw-zone-tile]")).toHaveLength(2);
+    expect(map.textContent).toContain("seated");
+    expect(map.textContent).toContain("Brass Lantern");
+
+    // Lock Ada's position.
+    map.querySelector<HTMLButtonElement>('[data-lw-actor-lock="actor-ada"]')!.click();
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.toggleActorLock?.id === "actor-ada" && m.patch.toggleActorLock.locked)).toBe(true);
+
+    // Move User to Oak Desk via the inline zone dropdown.
+    const moveSel = map.querySelector<HTMLSelectElement>('[data-lw-actor-move="actor-user"]')!;
+    moveSel.value = "Oak Desk";
+    moveSel.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.upsertActor?.id === "actor-user" && m.patch.upsertActor.zone === "Oak Desk")).toBe(true);
+
+    // Add a new zone.
+    const zoneInput = harness.root.querySelector<HTMLInputElement>("[data-lw-add-zone-input]")!;
+    zoneInput.value = "Bay Window";
+    zoneInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(harness.sent.some((m) => m.type === "update_world_state" && m.patch.addZone === "Bay Window")).toBe(true);
+    harness.destroy();
+  });
+
+  test("applies world_state_updated for the live chat even when cached state.activeChatId was stale", () => {
+    // Active chat reported by host is "chat-1", while cached backend state still held "chat-old".
+    const harness = mount(makeState({
+      activeChatId: "chat-old",
+      settings: settings({ enabled: true, connectionId: "conn-1" }),
+    }));
+    harness.push({
+      type: "world_state_updated",
+      chatId: "chat-1",
+      checkpointCount: 1,
+      worldState: {
+        version: 2, turn: 1, location: "Orsay City Plaza", danger: 1, tension: 2,
+        characters: ["Ninetales"], hooks: [], threads: [], offscreenPressures: [], relationships: [],
+        space: { layoutNotes: "", zones: ["plaza center"], actors: [], objects: [] },
+        clockMinutes: 0, lockedFields: {}, updatedAt: 42,
+      },
+    });
+    expect(harness.root.querySelector<HTMLInputElement>("[data-lw-world-location]")?.value).toBe("Orsay City Plaza");
+    expect(harness.root.querySelector<HTMLElement>("[data-lw-header-status]")?.textContent).toBe("Turn 1 · 1 checkpoint");
+    harness.destroy();
+  });
+
+  test("registers multi-page guide, gates backdrop-filter for Liquid Glass, watches connection organization, and cleans up on USER_LOGGED_OUT", () => {
+    instantTimers();
+    const root = document.createElement("div");
+    const composerAbove = document.createElement("div");
+    document.body.append(root, composerAbove);
+    const sent: FrontendToBackend[] = [];
+    let onBackendMessage: ((payload: unknown) => void) | null = null;
+    const eventListeners = new Map<string, Array<(payload: unknown) => void>>();
+    const selectMounts: Array<{ ariaLabel?: string; options: any[] }> = [];
+    const orgWatchers = new Map<string, (snapshot: any) => void>();
+    const orgUnsubs: string[] = [];
+    let injectedCss = "";
+    let drawerOptions: Record<string, any> = {};
+    const badges: Array<string | null> = [];
+
+    const ctx: any = {
+      host: { capabilities: { "connection-organization-v1": 1 } },
+      getActiveChat: () => ({ chatId: "chat-1", characterId: null }),
+      sendToBackend: (message: FrontendToBackend) => { sent.push(message); },
+      onBackendMessage: (handler: (payload: unknown) => void) => { onBackendMessage = handler; return () => {}; },
+      events: {
+        on: (event: string, handler: (payload: unknown) => void) => {
+          const list = eventListeners.get(event) ?? [];
+          list.push(handler);
+          eventListeners.set(event, list);
+          return () => {};
+        },
+      },
+      dom: { addStyle: (css: string) => { injectedCss = css; return () => {}; } },
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+      connections: {
+        organization: {
+          watch: ({ kind }: { kind: string }, handler: (snapshot: any) => void) => {
+            orgWatchers.set(kind, handler);
+            return () => { orgUnsubs.push(kind); };
+          },
+        },
+      },
+      ui: {
+        mount: (slot: string) => (slot === "chat_composer_above" ? composerAbove : null),
+        registerDrawerTab: (options: Record<string, any>) => {
+          drawerOptions = options;
+          return { root, setBadge: (value: string | null) => badges.push(value), destroy: () => {} };
+        },
+      },
+      components: {
+        mountSwitch: (host: HTMLElement, options: { checked: boolean; ariaLabel: string; onChange: (value: boolean) => void }) => {
+          const input = document.createElement("input");
+          input.type = "checkbox";
+          input.checked = options.checked;
+          input.setAttribute("aria-label", options.ariaLabel);
+          input.addEventListener("change", () => options.onChange(input.checked));
+          host.replaceChildren(input);
+          return { destroy: () => {} };
+        },
+        mountSelect: (host: HTMLElement, options: { value: string; ariaLabel?: string; options: any[]; onChange: (v: string) => void }) => {
+          selectMounts.push({ ariaLabel: options.ariaLabel, options: options.options });
+          const select = document.createElement("select");
+          if (options.ariaLabel) select.setAttribute("aria-label", options.ariaLabel);
+          for (const opt of options.options) select.appendChild(new Option(opt.label, opt.value));
+          select.value = options.value;
+          select.addEventListener("change", () => options.onChange(select.value));
+          host.replaceChildren(select);
+          return { destroy: () => {} };
+        },
+      },
+    };
+
+    const destroy = setupDrawer(ctx);
+    try {
+      // 1. Multi-page guide & glass-gated Liquid Glass CSS.
+      expect(drawerOptions.guide?.pages?.map((p: any) => p.path)).toEqual([
+        "world-state.md", "director.md", "jev.md", "shortcuts.md",
+      ]);
+      expect(injectedCss).toContain("html[data-glass] .lw-tabs");
+      expect(injectedCss).toContain("--lcs-liquid-filter");
+      expect(injectedCss).not.toMatch(/^\.lw-tabs\s*\{[^}]*backdrop-filter/m);
+
+    // 2. Push state + organization snapshots for LLM and Decision folders.
+    onBackendMessage!({
+      type: "state",
+      state: makeState({
+        settings: settings({ enabled: true, connectionId: "conn-1", jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }),
+        connections: [
+          { id: "conn-1", name: "Director A", provider: "openai", model: "gpt-4o", isDefault: true, hasApiKey: true },
+          { id: "conn-2", name: "Director B", provider: "anthropic", model: "claude", isDefault: false, hasApiKey: true },
+        ],
+        decisionConnections: [
+          { id: "decision-1", name: "Fast Jev", provider: "inception", model: "mercury-decide", isDefault: true, hasApiKey: true },
+        ],
+        livePhase: { chatId: "chat-1", stage: "directing", detail: "Drafting note…", startedAt: Date.now() },
+      }),
+    });
+    expect(composerAbove.querySelector("[data-lw-phase-pill]")).not.toBeNull();
+
+    selectMounts.length = 0;
+    orgWatchers.get("llm")?.({
+      kind: "llm", revision: "llm-r1", connections: [], recentConnectionIds: [],
+      folders: [{ id: "f1", name: "Story Models", connectionIds: ["conn-2", "conn-1"] }],
+    });
+    orgWatchers.get("decision")?.({
+      kind: "decision", revision: "dec-r1", connections: [], recentConnectionIds: [],
+      folders: [{ id: "f2", name: "Decision Folder", connectionIds: ["decision-1"] }],
+    });
+
+    const llmSelect = selectMounts.filter((m) => m.ariaLabel === "Director connection").at(-1);
+    const decSelect = selectMounts.filter((m) => m.ariaLabel === "Decision connection").at(-1);
+    expect(llmSelect?.options.map((o) => [o.value, o.group])).toEqual([
+      ["conn-2", "Story Models"],
+      ["conn-1", "Story Models"],
+    ]);
+    expect(decSelect?.options.map((o) => [o.value, o.group])).toEqual([
+      ["decision-1", "Decision Folder"],
+    ]);
+
+    // 3. Toggle Long-term chat memories in Director context.
+    root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
+    const memoriesSwitch = root.querySelector<HTMLInputElement>('[data-lw-view="director"] input[aria-label="Long-term chat memories"]')!;
+    expect(memoriesSwitch.checked).toBe(false);
+    memoriesSwitch.checked = true;
+    memoriesSwitch.dispatchEvent(new dom.window.Event("change"));
+    flushTimers();
+    expect(sent.some((m) => m.type === "save_settings" && m.settings.includeChatMemories === true)).toBe(true);
+
+    // 4. USER_LOGGED_OUT clears live phase pill, badge, and in-memory state synchronously.
+    for (const handler of eventListeners.get("USER_LOGGED_OUT") ?? []) {
+      handler({ userId: "user-1", reason: "logout" });
+    }
+    expect(composerAbove.querySelector("[data-lw-phase-pill]")).toBeNull();
+    expect(badges.at(-1)).toBeNull();
+    expect(root.textContent).toContain("Loading LumiWorld");
+
+      destroy();
+      expect(orgUnsubs.sort()).toEqual(["decision", "llm"]);
+    } finally {
+      (globalThis as any).setTimeout = realSetTimeout;
+      root.remove();
+      composerAbove.remove();
+    }
   });
 });

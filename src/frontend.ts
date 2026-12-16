@@ -1,14 +1,152 @@
-import type { SpindleFrontendContext } from "lumiverse-spindle-types";
+import type {
+  SpindleConnectionOrganizationSnapshot,
+  SpindleFrontendContext,
+  SpindleGuideDefinition,
+  SpindleSelectOption,
+} from "lumiverse-spindle-types";
 import {
-  BUILTIN_PROMPT_PRESET_ID, DEFAULT_SETTINGS, VISIBLE_GENERATION_TYPES, normalizeSettings,
-  type GateDefinition, type GateFallback, type GatePolicy, type JevGateRecord, type JevPhaseTrace,
-  type JevSettings, type JevTurnDiagnostics, type LumiWorldSettings, type PromptPreset, type ConnectionOption, type DecisionModelOption, type RunLogEntry,
+  BUILTIN_PROMPT_PRESET_ID, DEFAULT_CHAT_NOTES, DEFAULT_SETTINGS, VISIBLE_GENERATION_TYPES, normalizeSettings,
+  type ChatNotesState, type GateDefinition, type GateFallback, type GatePolicy, type InjectionPosition,
+  type InjectionRole, type JevGateRecord, type JevPhaseTrace, type JevPresetId, type JevSettings,
+  type JevTurnDiagnostics, type LiveTurnPhase, type LumiWorldSettings, type PromptPreset,
+  type ConnectionOption, type DecisionModelOption, type RunLogEntry,
 } from "./shared";
-import { GATE_CATALOG, GATE_CATEGORY_LABELS, GATE_CATEGORY_ORDER, directorGuidanceFromGates, resolveGatePolicy, supportedGateFallbacks } from "./gates";
+import {
+  GATE_CATALOG, GATE_CATEGORY_LABELS, GATE_CATEGORY_ORDER, JEV_GATE_PRESETS,
+  applyJevPreset, directorGuidanceFromGates, resolveGatePolicy, supportedGateFallbacks,
+} from "./gates";
+import {
+  defaultPhysicalSpace, defaultWorldState, formatClockMinutes,
+  type SceneThread, type SpatialActor, type WorldState, type WorldStateLockKey, type WorldStateManualEdit,
+} from "./world-state";
 import type { BackendToFrontend, FrontendState, FrontendToBackend } from "./types";
 
-const VERSION = "0.5.2";
-const ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 17.5c2.7 1.7 6.2 1.7 9 0 3.1-1.9 4.3-5.7 2.7-8.9"/><path d="M4.4 12.2c.4-3.3 3.2-5.9 6.6-5.9 1.9 0 3.6.8 4.8 2"/><path d="M18 4.5l.8 1.7 1.9.3-1.3 1.3.3 1.9-1.7-.9-1.7.9.3-1.9-1.3-1.3 1.9-.3.8-1.7z"/><path d="M7 13h6"/></svg>`;
+const VERSION = "0.6.0";
+type MultiPageGuideDefinition = SpindleGuideDefinition & {
+  pages?: Array<{ path: string; title?: string; markdown: string }>;
+};
+const GUIDE_DEFINITION: MultiPageGuideDefinition = {
+  title: "LumiWorld Guide",
+  markdown: [
+    "# LumiWorld v0.6 Guide",
+    "",
+    "LumiWorld maintains a per-chat **World State** ledger and spatial map, and prepares a private **Director note** before your chat model writes its next reply.",
+    "",
+    "## Topics",
+    "- [World State & Physical Space](world-state.md) — Scene ledger, Visual Zone Map, per-field locks, background spatial sync, timeline checkpoints, and per-chat / one-shot notes.",
+    "- [Director Setup & Context](director.md) — Connections, strong-target routing, triggers, cache-friendly placement, cadence, context toggles, and prompt presets.",
+    "- [Jev & Decision Models](jev.md) — Native Decision providers, quick presets, confidence floors, verification guardrails, and turn diagnostics.",
+    "- [Shortcuts & Troubleshooting](shortcuts.md) — Command Palette actions, Prompt Breakdown inspection, and common tips.",
+    "",
+    "## Three Views",
+    "- **World**: Your live play dashboard — inspect, edit, or lock the scene (location, tension, danger, clock), view the Visual Zone Map, steer the next reply with one-shot or per-chat notes, and review story threads, hooks, pressures, cast, and relationships.",
+    "- **Director**: Set up your Director connection, inspect recent Director turns, choose triggers/placement/cadence, manage context & physical-space tracking switches, global notes, and prompt presets.",
+    "- **Jev**: Optional fast System-1 adviser — inspect the last turn trace, switch quick presets, and tune verification guardrails and decisions.",
+  ].join("\n"),
+  pages: [
+    {
+      path: "world-state.md",
+      title: "World State & Physical Space",
+      markdown: [
+        "# World State & Physical Space",
+        "",
+        "LumiWorld saves a per-chat World State ledger (`chats/<chatId>/world.json`) that works standalone via structured Director `state_patch` output and with Jev enabled.",
+        "",
+        "## Tracked Scene Fields",
+        "- **Location**, **Tension** (`0–5`), **Danger** (`0–5`), and **In-world Clock** (`+15m`, `+1h`, `+1d`, reset).",
+        "- **Present Cast**, **Story Threads**, **Open Hooks**, **Offscreen Pressures**, and **Relationships** (`-10` to `+10`).",
+        "- **Physical Space & Blocking**: room layout/barriers, named zones, prop states, and per-character zone, posture, facing/proximity, and held items.",
+        "",
+        "## Visual Zone Map & Locks",
+        "- Characters and props group visually by zone with one-click zone moves and inline posture editing.",
+        "- Lock any field, room layout, or individual character so automatic updates never overwrite manual edits.",
+        "- Enable **Sync space after each reply (background)** in Director settings for a lightweight async reconciliation pass after each assistant reply with zero wait time added to generation.",
+        "",
+        "## Timeline Checkpoints & Notes",
+        "- Commits are staged during interception and saved with `(messageId, swipeId)` checkpoints only after a reply succeeds.",
+        "- Swipes, message deletions, and chat forks automatically keep the ledger synced.",
+        "- **One-shot notes** steer the next reply (bypassing cadence and Jev skips) and clear automatically once it lands; **Chat notes** stay isolated to the current chat.",
+        "",
+        "[Back to overview](index.md)",
+      ].join("\n"),
+    },
+    {
+      path: "director.md",
+      title: "Director Setup & Context",
+      markdown: [
+        "# Director Setup & Context",
+        "",
+        "## Connections & Routing",
+        "- Choose a saved Lumiverse LLM connection (organized by your Lumiverse folders when available) and an optional model override.",
+        "- Configure an optional **Strong Director** target for Jev's **Model routing** gate when a turn warrants a stronger model.",
+        "",
+        "## Placement & Cadence",
+        "- **Before last user message (default)**: keeps prefix KV caches warm and improves adherence.",
+        "- **After chat history**, **At chat history depth**, and **Top of prompt (Legacy)** are also available, along with **System** or **User** role selection.",
+        "- Set **Run cadence** above `1` to run every N turns unless forced or steered with a one-shot note.",
+        "",
+        "## Context Sources",
+        "- **Character** & **User persona**: active card description/personality and persona details.",
+        "- **Activated World Info**: parallel-fetched lore entries active for the current turn.",
+        "- **Long-term chat memories**: semantically recalled earlier conversation chunks when Lumiverse chat vectorization is enabled.",
+        "- **Scene state ledger**: feeds the current World State back into the Director.",
+        "",
+        "## Prompt Presets",
+        "- Create named system/user template presets under **Advanced settings → Prompt templates** while keeping **Built-in default** read-only.",
+        "",
+        "[Back to overview](index.md)",
+      ].join("\n"),
+    },
+    {
+      path: "jev.md",
+      title: "Jev & Decision Models",
+      markdown: [
+        "# Jev & Decision Models",
+        "",
+        "Jev uses Lumiverse's native **Decision connections** (`decisions-v1`). Built-in providers include **OpenRouter**, **NanoGPT**, **TypeSafe**, and **Inception** (Mercury Decide).",
+        "",
+        "## Quick Presets",
+        "- **Core**: balanced default guardrails and smart triggering.",
+        "- **Lite**: minimal gating for lower latency.",
+        "- **Strict**: tighter continuity, agency, and boundary verification.",
+        "- **Storyteller**: enables narrative pacing, hooks, callbacks, and world progression guidance.",
+        "",
+        "## How a Turn Runs",
+        "1. **Pre-Director batch**: smart trigger, context filtering, compaction, model routing, and narrative guidance in one request.",
+        "2. **Director draft**: writes the private note and optional `state_patch` / `spatial_patch`.",
+        "3. **Verification batch**: checks player agency, continuity, duplicates, intent, and boundaries; triggers at most one bounded repair + recheck if needed.",
+        "",
+        "Inspect **Last recorded Jev turn** to review exact answers, probabilities, confidence floors, tokens, and fallbacks.",
+        "",
+        "[Back to overview](index.md)",
+      ].join("\n"),
+    },
+    {
+      path: "shortcuts.md",
+      title: "Shortcuts & Troubleshooting",
+      markdown: [
+        "# Shortcuts & Troubleshooting",
+        "",
+        "## Command Palette (`Cmd/Ctrl+K`)",
+        "- **LumiWorld: Steer next reply (one-shot note)** — queue private guidance for the next reply.",
+        "- **LumiWorld: Direct next reply (force run)** — bypass cadence and Jev smart skipping on the next reply.",
+        "- **LumiWorld: Toggle Director on/off** — enable or disable automatic Director notes globally.",
+        "- **LumiWorld: Reset scene state for this chat** — clear the active chat's World State and checkpoints.",
+        "",
+        "## Inspecting Output",
+        "- Open Lumiverse's **Prompt Breakdown** after a reply and look for **LumiWorld Director** at its inserted index.",
+        "- Prompt previews and dry runs automatically skip both the Director and Jev.",
+        "",
+        "## Troubleshooting",
+        "- If a connection or permission warning appears at the top of the drawer, grant the listed permission in **Settings → Extensions**.",
+        "- If a Director call times out, fails, or is cancelled, Lumiverse continues the normal reply without blocking.",
+        "",
+        "[Back to overview](index.md)",
+      ].join("\n"),
+    },
+  ],
+};
+const ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5.5"/><path d="M7.35 9.06A10.2 3.3 0 1 0 16.65 9.06" transform="rotate(-28 12 12)"/><path d="M5.8 2.9c.25 1.35.95 2.05 2.3 2.3-1.35.25-2.05.95-2.3 2.3-.25-1.35-.95-2.05-2.3-2.3 1.35-.25 2.05-.95 2.3-2.3Z" fill="currentColor" stroke="none"/><circle cx="18.4" cy="17.6" r="1.05" fill="currentColor" stroke="none"/></svg>`;
 const LABELS: Record<string, string> = {
   normal: "New reply", continue: "Continue", regenerate: "Regenerate", swipe: "Swipe", impersonate: "Impersonate",
 };
@@ -23,7 +161,8 @@ const CSS = `
 .lw-icon svg { width:25px; height:25px; }
 .lw-title { margin:0; font-size:22px; line-height:1.2; font-weight:650; letter-spacing:-.5px; }
 .lw-title-row { display:flex; align-items:center; gap:8px; }
-.lw-tabs { position:sticky; top:0; z-index:2; display:flex; gap:2px; margin:2px 0 16px; padding:3px; border:1px solid var(--lumiverse-border); border-radius:10px; background:var(--lumiverse-surface-raised); backdrop-filter:blur(8px); }
+.lw-tabs { position:sticky; top:0; z-index:2; display:flex; gap:2px; margin:2px 0 16px; padding:3px; border:1px solid var(--lumiverse-border); border-radius:10px; background:var(--lumiverse-surface-raised); }
+html[data-glass] .lw-tabs { backdrop-filter:blur(var(--lcs-glass-blur,8px)) saturate(var(--lcs-liquid-saturation,1)) var(--lcs-liquid-filter, ); -webkit-backdrop-filter:blur(var(--lcs-glass-blur,8px)) saturate(var(--lcs-liquid-saturation,1)) var(--lcs-liquid-filter, ); }
 .lw-tab { position:relative; flex:1 1 0; display:flex; align-items:center; justify-content:center; min-width:0; min-height:34px; padding:6px 10px; border:0; border-radius:7px; color:var(--lumiverse-text-muted); background:transparent; font:inherit; font-size:12.5px; font-weight:600; cursor:pointer; transition:background .15s,color .15s; }
 .lw-tab-content { display:inline-flex; align-items:center; gap:7px; min-width:0; max-width:100%; }
 .lw-tab-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -101,6 +240,13 @@ const CSS = `
 .lw-details-body { display:grid; gap:16px; padding:0 0 18px; }
 .lw-details .lw-details { border:0; border-top:1px solid var(--lumiverse-border); }
 .lw-details .lw-details-body .lw-details-body { padding-bottom:0; }
+.lw-card-details { margin:0 0 12px; padding:0 13px; border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius-lg,12px); background:var(--lumiverse-surface-raised); }
+.lw-card-details > summary { padding:12px 0; font-weight:600; }
+.lw-card-details > .lw-details-body { gap:11px; padding:0 0 13px; }
+.lw-sub-details { margin-top:4px; border:0; border-top:1px solid var(--lumiverse-border); }
+.lw-sub-details > summary { padding:11px 0 4px; font-size:12px; color:var(--lumiverse-text-muted); }
+.lw-sub-details > .lw-details-body { gap:10px; padding:8px 0 2px; }
+.lw-status-slot { display:inline-flex; align-items:center; margin-left:auto; }
 .lw-footer { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding:16px 0 8px; color:var(--lumiverse-text-muted); font-size:11px; }
 .lw-footer .lw-button { min-height:28px; padding:3px 8px; font-size:11px; }
 .lw-footer-status { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
@@ -158,6 +304,70 @@ const CSS = `
 .lw-diag-unused { border-top:1px solid var(--lumiverse-border); padding-top:10px; }
 .lw-diag-unused > summary { color:var(--lumiverse-text-muted); cursor:pointer; font-size:12px; font-weight:600; }
 .lw-diag-unused > .lw-hint { margin:8px 0; }
+
+/* --- v0.6 World, Notes, Presets, Run History & Live Phase ----------- */
+.lw-chat-card { display:grid; gap:12px; margin:0 0 16px; padding:14px; border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius-lg,12px); background:var(--lumiverse-surface-raised); }
+.lw-chat-card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.lw-scene-strip { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--lumiverse-border); border-radius:8px; background:var(--lumiverse-fill-subtle); font-size:11.5px; }
+.lw-scene-strip-badges { display:flex; align-items:center; flex-wrap:wrap; gap:5px; }
+.lw-force-btn { min-height:28px; padding:3px 10px; font-size:11.5px; }
+.lw-force-btn[data-active="true"] { border-color:var(--lumiverse-primary); background:var(--lumiverse-primary-soft); color:var(--lumiverse-primary-text); }
+.lw-preset-pills { display:flex; flex-wrap:wrap; gap:6px; margin:4px 0 8px; }
+.lw-preset-pills .lw-button { min-height:28px; padding:4px 10px; font-size:11.5px; }
+.lw-world-card { display:grid; gap:10px; margin:0 0 12px; padding:13px; border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius-lg,12px); background:var(--lumiverse-surface-raised); }
+.lw-world-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.lw-lock-btn { min-height:24px; padding:2px 8px; border:1px solid var(--lumiverse-border); border-radius:999px; background:var(--lumiverse-fill-subtle); color:var(--lumiverse-text-muted); font:inherit; font-size:10.5px; font-weight:600; cursor:pointer; }
+.lw-lock-btn[data-locked="true"] { border-color:var(--lumiverse-warning); color:var(--lumiverse-warning); }
+.lw-stepper { display:inline-flex; align-items:center; gap:6px; }
+.lw-stepper .lw-button { min-height:28px; min-width:28px; padding:2px 8px; font-size:13px; }
+.lw-stepper-val { min-width:34px; text-align:center; font-weight:650; font-size:13px; }
+.lw-world-meters { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); }
+.lw-meter-box { display:grid; gap:6px; padding:9px 10px; border:1px solid var(--lumiverse-border); border-radius:8px; background:var(--lumiverse-fill-subtle); }
+.lw-chip-list { display:flex; flex-wrap:wrap; gap:6px; }
+.lw-chip { display:inline-flex; align-items:center; gap:5px; padding:3px 8px; border:1px solid var(--lumiverse-border); border-radius:999px; background:var(--lumiverse-fill-subtle); font-size:12px; }
+.lw-chip button { border:0; background:transparent; color:var(--lumiverse-text-muted); cursor:pointer; padding:0 2px; font:inherit; line-height:1; }
+.lw-chip button:hover { color:var(--lumiverse-danger); }
+.lw-inline-add { display:flex; gap:6px; align-items:center; }
+.lw-inline-add .lw-input { flex:1 1 auto; min-height:32px; padding:6px 9px; font-size:12px; }
+.lw-inline-add .lw-button { min-height:32px; padding:4px 10px; font-size:12px; }
+.lw-item-list { display:grid; gap:6px; }
+.lw-item-row { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 9px; border:1px solid var(--lumiverse-border); border-radius:8px; background:var(--lumiverse-fill-subtle); font-size:12px; }
+.lw-item-row[data-muted="true"] { opacity:.65; }
+.lw-item-label { min-width:0; flex:1 1 auto; overflow-wrap:anywhere; }
+.lw-item-actions { display:flex; align-items:center; gap:5px; flex:none; }
+.lw-item-actions .lw-select { min-height:26px; padding:2px 6px; font-size:11px; width:auto; }
+.lw-item-actions .lw-button { min-height:26px; padding:2px 7px; font-size:11px; }
+.lw-run-list { display:grid; gap:8px; }
+.lw-run-card { display:grid; gap:6px; padding:10px 11px; border:1px solid var(--lumiverse-border); border-radius:8px; background:var(--lumiverse-fill-subtle); font-size:12px; }
+.lw-run-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.lw-run-preview { margin:0; color:var(--lumiverse-text); font-size:12px; line-height:1.45; overflow-wrap:anywhere; }
+.lw-phase-pill { display:inline-flex; align-items:center; gap:7px; margin:4px 8px; padding:4px 10px; border:1px solid var(--lumiverse-primary-muted); border-radius:999px; background:var(--lumiverse-primary-soft); color:var(--lumiverse-primary-text); font:11.5px/1.3 var(--lumiverse-font-family,system-ui,sans-serif); font-weight:600; }
+html[data-glass] .lw-phase-pill { backdrop-filter:blur(var(--lcs-glass-blur,8px)) saturate(var(--lcs-liquid-saturation,1)) var(--lcs-liquid-filter, ); -webkit-backdrop-filter:blur(var(--lcs-glass-blur,8px)) saturate(var(--lcs-liquid-saturation,1)) var(--lcs-liquid-filter, ); }
+.lw-phase-pill-dot { width:6px; height:6px; border-radius:50%; background:var(--lumiverse-primary); animation:lw-pulse 1.2s ease-in-out infinite; }
+@keyframes lw-pulse { 0%,100%{opacity:1;} 50%{opacity:.35;} }
+
+/* --- Visual Zone Map & Physical Space Blocking ---------------------- */
+.lw-space-map { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr)); }
+.lw-zone-tile { display:grid; gap:8px; align-content:start; padding:10px; border:1px solid var(--lumiverse-border); border-radius:10px; background:var(--lumiverse-fill-subtle); }
+.lw-zone-tile[data-unassigned="true"] { border-style:dashed; }
+.lw-zone-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.lw-zone-title { display:inline-flex; align-items:center; gap:6px; font-size:11.5px; font-weight:650; letter-spacing:.03em; text-transform:uppercase; color:var(--lumiverse-primary-text); }
+.lw-zone-head .lw-button { min-height:22px; padding:1px 6px; font-size:10.5px; }
+.lw-actor-card { display:grid; gap:5px; padding:8px 9px; border:1px solid var(--lumiverse-border); border-radius:8px; background:var(--lumiverse-surface-raised); font-size:12px; }
+.lw-actor-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.lw-actor-id { display:inline-flex; align-items:center; gap:6px; min-width:0; }
+.lw-avatar { display:grid; place-items:center; width:22px; height:22px; flex:none; border-radius:999px; background:var(--lumiverse-primary-soft); color:var(--lumiverse-primary-text); font-size:10.5px; font-weight:700; }
+.lw-actor-name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.lw-actor-meta { display:grid; gap:2px; font-size:11.5px; color:var(--lumiverse-text-muted); line-height:1.4; }
+.lw-actor-meta strong { color:var(--lumiverse-text); font-weight:550; }
+.lw-actor-bar { display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-top:2px; }
+.lw-actor-bar .lw-select { min-height:24px; padding:2px 6px; font-size:11px; flex:1 1 110px; }
+.lw-actor-bar .lw-button { min-height:24px; padding:2px 7px; font-size:10.5px; }
+.lw-actor-edit { display:grid; gap:6px; padding-top:4px; border-top:1px solid var(--lumiverse-border); }
+.lw-actor-edit .lw-input { min-height:30px; padding:5px 8px; font-size:11.5px; }
+.lw-prop-list { display:flex; flex-wrap:wrap; gap:5px; padding-top:4px; border-top:1px dashed var(--lumiverse-border); }
+.lw-space-subform { display:grid; gap:7px; padding:9px 10px; border:1px solid var(--lumiverse-border); border-radius:8px; background:var(--lumiverse-fill-subtle); }
+.lw-space-subform .lw-input, .lw-space-subform .lw-select { min-height:32px; padding:6px 8px; font-size:12px; }
 .lw-diag-unused .lw-diag-list { margin-top:8px; }
 .lw-diag-list { display:grid; gap:4px; max-height:360px; overflow:auto; }
 .lw-diag-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:4px 10px; padding:8px 10px; border:1px solid var(--lumiverse-border); border-radius:8px; background:var(--lumiverse-fill-subtle); }
@@ -230,8 +440,81 @@ export class SettingsSaveQueue {
     if (this.inFlightRevision === revision) this.inFlightRevision = null;
     return this.isDirty;
   }
+  reset(): void {
+    this.revision = 0;
+    this.savedRevision = 0;
+    this.inFlightRevision = null;
+  }
   get isInFlight(): boolean { return this.inFlightRevision !== null; }
   get isDirty(): boolean { return this.revision > this.savedRevision; }
+}
+
+export function buildOrganizedConnectionOptions(
+  connections: ConnectionOption[],
+  organization: SpindleConnectionOrganizationSnapshot | null | undefined,
+  options: {
+    selectedId?: string | null;
+    unavailableLabel?: string;
+    includeDefaultBadge?: boolean;
+  } = {},
+): SpindleSelectOption[] {
+  const byId = new Map<string, ConnectionOption>();
+  for (const connection of connections) byId.set(connection.id, connection);
+
+  const toOption = (connection: ConnectionOption, group: string): SpindleSelectOption => ({
+    value: connection.id,
+    label: connection.name || connection.id,
+    sublabel: [
+      connection.provider,
+      connection.model,
+      options.includeDefaultBadge && connection.isDefault ? "default" : null,
+      connection.hasApiKey ? null : "No API key",
+    ].filter(Boolean).join(" · "),
+    group,
+  });
+
+  const result: SpindleSelectOption[] = [];
+  const placed = new Set<string>();
+
+  if (organization && Array.isArray(organization.folders) && organization.folders.length > 0) {
+    const hasNamedFolders = organization.folders.some((folder) => typeof folder.name === "string" && folder.name.trim().length > 0);
+    if (!hasNamedFolders && Array.isArray(organization.recentConnectionIds) && organization.recentConnectionIds.length > 0) {
+      for (const recentId of organization.recentConnectionIds.slice(0, 4)) {
+        const connection = byId.get(recentId);
+        if (!connection || placed.has(recentId)) continue;
+        placed.add(recentId);
+        result.push(toOption(connection, "Recently used"));
+      }
+    }
+    for (const folder of organization.folders) {
+      const folderGroup = hasNamedFolders
+        ? (typeof folder.name === "string" && folder.name.trim() ? folder.name.trim() : "Uncategorized")
+        : null;
+      for (const id of folder.connectionIds) {
+        const connection = byId.get(id);
+        if (!connection || placed.has(id)) continue;
+        placed.add(id);
+        result.push(toOption(connection, folderGroup ?? (connection.provider || "Connections")));
+      }
+    }
+  }
+
+  for (const connection of connections) {
+    if (placed.has(connection.id)) continue;
+    placed.add(connection.id);
+    result.push(toOption(connection, connection.provider || "Connections"));
+  }
+
+  if (options.selectedId && !placed.has(options.selectedId)) {
+    result.unshift({
+      value: options.selectedId,
+      label: options.unavailableLabel || "Saved connection unavailable",
+      sublabel: options.selectedId,
+      group: "Unavailable",
+    });
+  }
+
+  return result;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -330,17 +613,30 @@ export function setup(ctx: SpindleFrontendContext) {
   let decisionCatalogSignature: string | null = null;
   let nextDecisionCatalogRequestId = 0;
   let pendingDecisionCatalogRequestId: number | null = null;
+  let llmOrgSnapshot: SpindleConnectionOrganizationSnapshot | null = null;
+  let decisionOrgSnapshot: SpindleConnectionOrganizationSnapshot | null = null;
   let advancedOpen = false;
   let templatesOpen = false;
   let pendingPresetDeleteId: string | null = null;
   let notesOpen = false;
-  let jevOpen = false;
+  let runsOpen = false;
+  let strongDirectorOpen: boolean | null = null;
+  let pendingWorldReset = false;
+  let editingActorId: string | null = null;
+  let addActorOpen = false;
+  let addPropOpen = false;
+  const worldSectionOpen = new Map<string, boolean>();
+  let jevConnectionOpen: boolean | null = null;
   let jevAdvancedOpen = false;
   let gatesOpen = false;
+  let chatNotesSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let chatNotesDraft: ChatNotesState = { ...DEFAULT_CHAT_NOTES };
+  let livePhase: LiveTurnPhase | null = null;
+  let livePhasePillEl: HTMLElement | null = null;
   /** Gate ids whose detail sheet is expanded. Survives re-renders. */
   const openGates = new Set<string>();
-  type LumiTab = "director" | "jev";
-  let activeTab: LumiTab = "director";
+  type LumiTab = "world" | "director" | "jev";
+  let activeTab: LumiTab = "world";
   /** Header parts re-targeted on every view switch. */
   /** The header and its switch survive every re-render. */
   let headerElement: HTMLElement | null = null;
@@ -350,13 +646,16 @@ export function setup(ctx: SpindleFrontendContext) {
   /** Which view's setting the header switch currently drives. */
   let headerMountedTab: LumiTab | null = null;
   let headerMountedEnabled: boolean | null = null;
-  let diagnosticsOpen = false;
+  let diagnosticsOpen: boolean | null = null;
   let nextFieldId = 0;
 
   cleanups.push(ctx.dom.addStyle(CSS));
   const drawer = ctx.ui.registerDrawerTab({
-    id: "lumi-world", title: "LumiWorld", shortName: "Director", headerTitle: "LumiWorld",
-    description: "Private Director notes for chat replies", keywords: ["lumiworld", "director", "prompt"], iconSvg: ICON,
+    id: "lumi-world", title: "LumiWorld", shortName: "World", headerTitle: "LumiWorld",
+    description: "Private Director notes and per-chat World State for chat replies",
+    keywords: ["lumiworld", "world", "director", "scene", "jev", "prompt"],
+    guide: GUIDE_DEFINITION,
+    iconSvg: ICON,
   });
   cleanups.push(() => drawer.destroy());
 
@@ -438,6 +737,68 @@ export function setup(ctx: SpindleFrontendContext) {
     }
   }
 
+  function liveBadgeLabel(): string | null {
+    if (!livePhase || livePhase.stage === "idle") return null;
+    switch (livePhase.stage) {
+      case "gating": return "Gate";
+      case "directing": return "Dir";
+      case "verifying": return "Check";
+      case "repairing": return "Fix";
+      default: return null;
+    }
+  }
+
+  function updateLivePhaseUI(): void {
+    const phaseText = livePhase && livePhase.stage !== "idle"
+      ? `LumiWorld · ${livePhase.detail || livePhase.stage}`
+      : null;
+    if (phaseText && draft.showLivePhasePill && typeof ctx.ui?.mount === "function") {
+      try {
+        if (!livePhasePillEl || !livePhasePillEl.isConnected) {
+          const mountPoint = ctx.ui.mount("chat_composer_above");
+          if (mountPoint) {
+            livePhasePillEl = el("div", "lw-phase-pill");
+            livePhasePillEl.dataset.lwPhasePill = "";
+            livePhasePillEl.setAttribute("role", "status");
+            livePhasePillEl.setAttribute("aria-live", "polite");
+            mountPoint.appendChild(livePhasePillEl);
+          }
+        }
+        if (livePhasePillEl) {
+          livePhasePillEl.replaceChildren(el("span", "lw-phase-pill-dot"), el("span", undefined, phaseText));
+        }
+      } catch {
+        // Host may not support composer mount points.
+      }
+    } else if (livePhasePillEl) {
+      try { livePhasePillEl.remove(); } catch { /* noop */ }
+      livePhasePillEl = null;
+    }
+    updateHeaderStatus();
+    drawer.setBadge(
+      saveState === "error" ? "Error"
+        : saveState === "saving" ? "Saving"
+        : liveBadgeLabel(),
+    );
+  }
+
+  function currentChatId(): string | null {
+    return activeChat(ctx).chatId ?? state?.activeChatId ?? null;
+  }
+
+  function scheduleChatNotesSave(chatId: string, patch: Partial<ChatNotesState>, delay = 400): void {
+    chatNotesDraft = { ...chatNotesDraft, ...patch };
+    if (chatNotesSaveTimer) clearTimeout(chatNotesSaveTimer);
+    chatNotesSaveTimer = setTimeout(() => {
+      chatNotesSaveTimer = null;
+      send({ type: "save_chat_notes", chatId, patch: { chatNotes: chatNotesDraft.chatNotes, oneShotNote: chatNotesDraft.oneShotNote } });
+    }, delay);
+  }
+
+  function sendWorldEdit(chatId: string, patch: WorldStateManualEdit): void {
+    send({ type: "update_world_state", chatId, patch });
+  }
+
   function updateSaveStatus(): void {
     preserveDrawerScroll(() => {
       const badge = drawer.root.querySelector<HTMLElement>("[data-lw-save-status]");
@@ -447,7 +808,7 @@ export function setup(ctx: SpindleFrontendContext) {
       }
       const retry = drawer.root.querySelector<HTMLButtonElement>("[data-lw-retry]");
       if (retry) retry.hidden = saveState !== "error";
-      drawer.setBadge(saveState === "error" ? "Error" : saveState === "saving" ? "Saving" : null);
+      drawer.setBadge(saveState === "error" ? "Error" : saveState === "saving" ? "Saving" : liveBadgeLabel());
     });
   }
 
@@ -539,14 +900,10 @@ export function setup(ctx: SpindleFrontendContext) {
   function connectionField(strong = false): HTMLElement {
     const slot = el("div", "lw-control");
     const connectionId = strong ? draft.strongConnectionId : draft.connectionId;
-    const options = (state?.connections ?? []).map((connection) => ({
-      value: connection.id, label: connection.name || connection.id,
-      sublabel: [connection.provider, connection.model, connection.hasApiKey ? null : "No API key"].filter(Boolean).join(" · "),
-      group: connection.provider || "Connections",
-    }));
-    if (connectionId && !options.some((option) => option.value === connectionId)) {
-      options.unshift({ value: connectionId, label: "Saved connection unavailable", sublabel: connectionId, group: "Unavailable" });
-    }
+    const options = buildOrganizedConnectionOptions(state?.connections ?? [], llmOrgSnapshot, {
+      selectedId: connectionId,
+      unavailableLabel: "Saved connection unavailable",
+    });
     const change = (value: string) => strong
       ? mutate({ strongConnectionId: value || null, strongModelOverride: "" }, true)
       : mutate({ connectionId: value || null, modelOverride: "" }, true);
@@ -734,18 +1091,54 @@ export function setup(ctx: SpindleFrontendContext) {
   }
 
   function decisionConnectionField(): HTMLElement {
+    const slot = el("div", "lw-control");
     const selected = selectedDecisionConnection();
-    const options = [{ value: "", label: `Account default${draft.jev.connectionId === null && selected ? ` · ${selected.name || selected.id}` : ""}` },
-      ...(state?.decisionConnections ?? []).map((connection) => ({
-        value: connection.id,
-        label: `${connection.name || connection.id} · ${connection.provider}${connection.isDefault ? " · default" : ""}`,
-      }))];
-    if (draft.jev.connectionId && !options.some((option) => option.value === draft.jev.connectionId)) {
-      options.push({ value: draft.jev.connectionId, label: `Saved connection unavailable · ${draft.jev.connectionId}` });
-    }
-    return field("Decision connection", selectControl(draft.jev.connectionId ?? "", options, "Decision connection", (value) => {
+    const defaultLabel = `Account default${draft.jev.connectionId === null && selected ? ` · ${selected.name || selected.id}` : ""}`;
+    const organizedOptions = buildOrganizedConnectionOptions(state?.decisionConnections ?? [], decisionOrgSnapshot, {
+      selectedId: draft.jev.connectionId,
+      unavailableLabel: "Saved connection unavailable",
+      includeDefaultBadge: true,
+    });
+    const change = (value: string) => {
       mutateJev({ connectionId: value || null, model: "" }, true);
-    }), "Manage providers and API keys in Lumiverse’s Decision connections.");
+    };
+    const fallback = () => {
+      const byId = new Map((state?.decisionConnections ?? []).map((connection) => [connection.id, connection]));
+      const fallbackOptions = [
+        { value: "", label: defaultLabel },
+        ...organizedOptions.map((option) => {
+          const connection = byId.get(option.value);
+          return {
+            value: option.value,
+            label: connection
+              ? `${connection.name || connection.id} · ${connection.provider}${connection.isDefault ? " · default" : ""}`
+              : `${option.label}${option.sublabel ? ` · ${option.sublabel}` : ""}`,
+          };
+        }),
+      ];
+      const select = el("select", "lw-select");
+      for (const option of fallbackOptions) select.appendChild(new Option(option.label, option.value));
+      select.value = draft.jev.connectionId ?? "";
+      select.setAttribute("aria-label", "Decision connection");
+      select.addEventListener("change", () => change(select.value));
+      slot.replaceChildren(select);
+    };
+    if (ctx.components?.mountSelect) {
+      queueMount(() => ctx.components.mountSelect(slot, {
+        value: draft.jev.connectionId ?? "",
+        options: organizedOptions,
+        placeholder: defaultLabel,
+        searchPlaceholder: "Search Decision connections…",
+        emptyMessage: state?.decisionConnectionError || "No Decision connections found.",
+        clearable: true,
+        clearLabel: defaultLabel,
+        ariaLabel: "Decision connection",
+        onChange: change,
+      }), fallback);
+    } else {
+      fallback();
+    }
+    return field("Decision connection", slot, "Manage providers and API keys in Lumiverse’s Decision connections.");
   }
 
   function decisionModelField(): HTMLElement {
@@ -854,30 +1247,50 @@ export function setup(ctx: SpindleFrontendContext) {
     if (hint) hint.textContent = decisionSetupProblem() || "Uses your Decision connection for one tiny yes/no question; your chat is not sent.";
   }
 
-  /**
-   * The Jev surface, laid out like the Director one: a primary connection card
-   * with the picker, the model, and the action that tests it, then an Advanced
-   * settings block for the shape of the request.
-   */
-  function jevSection(): HTMLElement {
-    const section = el("section", "lw-section");
-
-    if (!draft.jev.enabled) {
-      const panel = el("div", "lw-panel");
-      panel.dataset.active = "false";
-      const card = el("div", "lw-control-card");
-      card.append(el("div", "lw-panel-soon",
-        "Jev is off. LumiWorld runs exactly as the Director-only baseline: one Director call per selected reply type, no network calls beyond your own connection."));
-      panel.append(card);
-      section.append(panel);
-      return section;
+  function jevPresetsCard(): HTMLElement {
+    const card = el("section", "lw-world-card");
+    card.setAttribute("aria-label", "Jev quick presets");
+    card.append(el("h2", "lw-section-title", "Quick presets"));
+    const presetPills = el("div", "lw-preset-pills");
+    for (const preset of JEV_GATE_PRESETS) {
+      const btn = button(preset.label, () => {
+        const nextJev = applyJevPreset(draft.jev, preset.id as JevPresetId);
+        mutate({ jev: nextJev }, true);
+        showNotice({ tone: "success", text: `Applied Jev preset: ${preset.label}.` }, 4500);
+      });
+      btn.dataset.lwJevPreset = preset.id;
+      btn.title = preset.description;
+      presetPills.append(btn);
     }
+    card.append(presetPills, el("p", "lw-hint", "Apply a starting profile, then fine-tune any decision below."));
+    return card;
+  }
 
-    // --- Connection: the analogue of the Director's connection card -----------
-    const core = el("section", "lw-setup");
-    core.setAttribute("aria-label", "Jev connection");
-
+  /**
+   * Jev connection & context setup: auto-expanded when setup is needed,
+   * collapsed into a tidy status card once Ready.
+   */
+  function jevConnectionSection(): HTMLElement {
     requestDecisionModels();
+    const expanded = jevConnectionOpen ?? !canTestJev();
+    const details = el("details", "lw-details lw-card-details");
+    details.open = expanded;
+    details.addEventListener("toggle", () => { jevConnectionOpen = details.open; });
+
+    const summary = el("summary");
+    const copy = el("span", "lw-summary-copy");
+    copy.append(
+      el("span", undefined, "Connection & context"),
+      el("span", "lw-hint", "Decision provider, model, and state inputs"),
+    );
+    const statusSlot = el("span", "lw-status-slot");
+    statusSlot.dataset.lwJevStatus = "";
+    summary.append(copy, statusSlot);
+    details.append(summary);
+
+    const body = el("div", "lw-details-body");
+    const core = el("div", "lw-stack");
+    core.setAttribute("aria-label", "Jev connection");
     core.append(decisionConnectionField());
     const fields = el("div", "lw-fields");
     fields.append(decisionModelField());
@@ -895,9 +1308,9 @@ export function setup(ctx: SpindleFrontendContext) {
     hint.dataset.lwJevHint = "";
     actions.append(test, hint);
     core.append(actions);
-    section.append(core);
+    body.append(core);
 
-    const context = el("section", "lw-section");
+    const context = el("div", "lw-stack");
     context.setAttribute("aria-label", "Jev context");
     context.append(el("h2", "lw-section-title", "Include in Jev state"));
     context.append(el("p", "lw-hint", "Choose what Jev sees when deciding. These switches are independent of the Director's context switches."));
@@ -906,12 +1319,16 @@ export function setup(ctx: SpindleFrontendContext) {
       switchField("Character", draft.jev.includeCharacter, (includeCharacter) => mutateJev({ includeCharacter })),
       switchField("User persona", draft.jev.includeUserPersona, (includeUserPersona) => mutateJev({ includeUserPersona })),
       switchField("Activated World Info", draft.jev.includeWorldInfoEntries, (includeWorldInfoEntries) => mutateJev({ includeWorldInfoEntries })),
+      switchField("Long-term chat memories", draft.jev.includeChatMemories, (includeChatMemories) => mutateJev({ includeChatMemories })),
     );
     context.append(contextRows);
-    section.append(context);
+    body.append(context);
+    details.append(body);
+    return details;
+  }
 
-    // --- Advanced settings: the shape of the batched request ------------------
-    const advanced = el("details", "lw-details");
+  function jevAdvancedSection(): HTMLElement {
+    const advanced = el("details", "lw-details lw-card-details");
     advanced.open = jevAdvancedOpen;
     advanced.addEventListener("toggle", () => { jevAdvancedOpen = advanced.open; });
     const summary = el("summary");
@@ -947,9 +1364,7 @@ export function setup(ctx: SpindleFrontendContext) {
     advancedBody.append(el("div", "lw-hint",
       "The state is a redacted projection: recent turns plus the context sources you enabled, never your full transcript."));
     advanced.append(advancedBody);
-    section.append(advanced);
-
-    return section;
+    return advanced;
   }
 
   function gatesSection(): HTMLElement {
@@ -963,7 +1378,7 @@ export function setup(ctx: SpindleFrontendContext) {
       badge: `${enabled}/${definitions.length}`,
       expanded: gatesOpen,
       onToggle: (open) => { gatesOpen = open; },
-      className: "lw-gates",
+      className: "lw-gates lw-card-details",
     }, (body) => {
       body.classList.add("lw-gate-body");
       body.append(el("p", "lw-hint",
@@ -1175,8 +1590,9 @@ export function setup(ctx: SpindleFrontendContext) {
       badgeTone: run?.trace?.directiveDisposition === "withheld" || generationOutcome === "failed" || generationOutcome === "stopped" || generationOutcome === "superseded" ? "error"
         : run?.status === "success" ? run.jev?.status === "degraded" || run.jev?.fallbackCount ? "warning" : "success"
         : run?.status === "error" || run?.status === "timeout" ? "error" : "warning",
-      expanded: diagnosticsOpen,
+      expanded: diagnosticsOpen ?? Boolean(run),
       onToggle: (open) => { diagnosticsOpen = open; },
+      className: "lw-card-details",
     }, (body) => {
       if (run) body.append(diagnosticsPanel(run));
       else body.append(el("p", "lw-hint", "Generate a reply to see the full turn trace here."));
@@ -1551,7 +1967,7 @@ export function setup(ctx: SpindleFrontendContext) {
     const brand = el("div", "lw-brand");
     const icon = el("div", "lw-icon"); icon.innerHTML = ICON; icon.setAttribute("aria-hidden", "true");
     const title = el("div");
-    headerTitle = el("h1", "lw-title", "Director");
+    headerTitle = el("h1", "lw-title", "World");
     const status = el("span", "lw-status");
     status.dataset.lwHeaderStatus = "";
     title.append(headerTitle, status);
@@ -1568,12 +1984,13 @@ export function setup(ctx: SpindleFrontendContext) {
   function refreshHeader(): void {
     if (!headerTitle || !headerToggleSlot) return;
     const jev = activeTab === "jev";
+    const world = activeTab === "world";
 
-    headerTitle.textContent = jev ? "Jev" : "Director";
+    headerTitle.textContent = jev ? "Jev" : world ? "World" : "Director";
 
     // Saved settings arrive after the header is first built. Rebuild if their
     // switch value differs from the control mounted with the initial defaults.
-    const enabled = jev ? draft.jev.enabled : draft.enabled;
+    const enabled = jev ? draft.jev.enabled : world ? draft.worldStateEnabled : draft.enabled;
     if (headerMountedTab !== activeTab || headerMountedEnabled !== enabled) {
       if (headerToggleHandle) {
         const index = handles.indexOf(headerToggleHandle);
@@ -1583,15 +2000,21 @@ export function setup(ctx: SpindleFrontendContext) {
       }
       headerToggleSlot.replaceChildren();
 
+      const ariaLabel = jev ? "Enable Jev" : world ? "Enable World State" : "Enable Director";
       const onChange = jev
         ? (next: boolean) => { headerMountedEnabled = next; mutateJev({ enabled: next }, true); }
-        : (next: boolean) => { headerMountedEnabled = next; mutate({ enabled: next }); };
+        : world
+          ? (next: boolean) => {
+            headerMountedEnabled = next;
+            mutate({ worldStateEnabled: next, jev: { ...draft.jev, worldStateEnabled: next } }, true);
+          }
+          : (next: boolean) => { headerMountedEnabled = next; mutate({ enabled: next }); };
       const slot = headerToggleSlot;
       const fallback = () => {
         const input = el("input");
         input.type = "checkbox";
         input.checked = enabled;
-        input.setAttribute("aria-label", jev ? "Enable Jev" : "Enable Director");
+        input.setAttribute("aria-label", ariaLabel);
         input.addEventListener("change", () => onChange(input.checked));
         slot.replaceChildren(input);
       };
@@ -1602,7 +2025,7 @@ export function setup(ctx: SpindleFrontendContext) {
         try {
           headerToggleHandle = ctx.components.mountSwitch(slot, {
             checked: enabled, size: "md",
-            ariaLabel: jev ? "Enable Jev" : "Enable Director",
+            ariaLabel,
             onChange,
           });
           mounted = true;
@@ -1625,18 +2048,56 @@ export function setup(ctx: SpindleFrontendContext) {
     const intro = drawer.root.querySelector<HTMLElement>("[data-lw-intro]");
     if (!intro) return;
     intro.textContent = activeTab === "jev"
-      ? "Gate the Director with cheap structured decisions, and see what it decided."
-      : "Guide your next reply with a private Director note.";
+      ? "Gate the Director with cheap structured decisions, and inspect what it decided."
+      : activeTab === "world"
+        ? "Live scene state, spatial map, and per-chat Director steering."
+        : "Configure the Director connection, context, placement, and turn history.";
   }
 
   /** Keeps the header status line honest for whichever view is active. */
   function updateHeaderStatus(): void {
     const badge = drawer.root.querySelector<HTMLElement>("[data-lw-header-status]");
     if (!badge || !state) return;
+    if (livePhase && livePhase.stage !== "idle") {
+      badge.textContent = livePhase.detail || `Working (${livePhase.stage})…`;
+      badge.dataset.tone = "warning";
+      return;
+    }
     if (activeTab === "jev") {
       const ready = draft.jev.enabled && canTestJev();
       badge.textContent = !draft.jev.enabled ? "Disabled" : jevStatusLabel();
       badge.dataset.tone = !draft.jev.enabled ? "neutral" : ready ? "success" : "warning";
+      return;
+    }
+    if (activeTab === "world") {
+      if (!draft.worldStateEnabled) {
+        badge.textContent = "Disabled";
+        badge.dataset.tone = "neutral";
+        return;
+      }
+      if (!draft.enabled) {
+        badge.textContent = "Director is off";
+        badge.dataset.tone = "warning";
+        return;
+      }
+      const directorReady = !!state.permissions.interceptor && canTest() && draft.generationTypes.length > 0;
+      if (!directorReady) {
+        badge.textContent = "Director needs setup";
+        badge.dataset.tone = "warning";
+        return;
+      }
+      const chatId = currentChatId();
+      if (!chatId) {
+        badge.textContent = "Open a chat";
+        badge.dataset.tone = "neutral";
+        return;
+      }
+      const ws = state.worldState;
+      const checkpoints = state.worldCheckpointCount ?? 0;
+      badge.textContent = ws && ws.turn > 0
+        ? `Turn ${ws.turn}${checkpoints ? ` · ${checkpoints} checkpoint${checkpoints === 1 ? "" : "s"}` : ""}`
+        : "Ready · awaiting first turn";
+      badge.dataset.tone = "success";
       return;
     }
     const ready = draft.enabled && !!state.permissions.interceptor && canTest() && draft.generationTypes.length > 0;
@@ -1646,10 +2107,6 @@ export function setup(ctx: SpindleFrontendContext) {
 
   /**
    * A segmented view switcher for the single drawer tab.
-   *
-   * The host allows one tab per extension here, so the Director and Jev surfaces
-   * live as two views inside it. Views are hidden rather than re-rendered, which
-   * keeps typed-but-unsaved input alive when switching.
    */
   function viewTabs(): HTMLElement {
     const list = el("div", "lw-tabs");
@@ -1657,8 +2114,9 @@ export function setup(ctx: SpindleFrontendContext) {
     list.setAttribute("aria-label", "LumiWorld views");
 
     const entries: Array<{ id: LumiTab; label: string; hint: string }> = [
-      { id: "director", label: "Director", hint: "Connection, triggers, and context" },
-      { id: "jev", label: "Jev", hint: "Gate setup and last-turn decisions" },
+      { id: "world", label: "World", hint: "Live scene state, spatial map, and per-chat Director steering" },
+      { id: "director", label: "Director", hint: "Connection, turn history, triggers, context, and templates" },
+      { id: "jev", label: "Jev", hint: "Last turn trace, presets, setup, and decisions" },
     ];
 
     for (const entry of entries) {
@@ -1709,20 +2167,23 @@ export function setup(ctx: SpindleFrontendContext) {
 
   /**
    * What, if anything, a view tab needs to flag.
-   *
-   * Returns null when there is nothing to act on: a disabled feature is a choice,
-   * not a problem, and a working feature needs no badge.
    */
   function tabMarker(tab: LumiTab): { tone: "off" | "warning" | "success"; label: string } | null {
     if (!state) return null;
 
     if (tab === "director") {
-      // The header already states whether the Director is ready, so the tab only
-      // flags the case that actually blocks a generation.
       if (!draft.enabled) return null;
       if (!state.permissions.interceptor) return { tone: "warning", label: "Interceptor permission is not granted" };
       if (!draft.generationTypes.length) return { tone: "warning", label: "No reply types are selected" };
       if (!canTest()) return { tone: "warning", label: "Choose a connection and model" };
+      return null;
+    }
+
+    if (tab === "world") {
+      if (!draft.worldStateEnabled) return null;
+      if (state.worldState && state.worldState.turn > 0) {
+        return { tone: "success", label: `Scene tracked (turn ${state.worldState.turn})` };
+      }
       return null;
     }
 
@@ -1781,9 +2242,10 @@ export function setup(ctx: SpindleFrontendContext) {
 
     shell.append(viewTabs());
 
+    const worldView = renderWorldView();
     const directorView = renderDirectorView();
     const jevView = renderJevView();
-    shell.append(directorView, jevView);
+    shell.append(worldView, directorView, jevView);
 
     const footer = el("footer", "lw-footer");
     footer.append(el("span", undefined, `LumiWorld ${VERSION}`));
@@ -1801,13 +2263,14 @@ export function setup(ctx: SpindleFrontendContext) {
     updateDirectorStatus(); updateSaveStatus(); updateTestButton(); updateDecisionModels(); renderNotice();
   }
 
-  /** Director surface: connection, what it runs for, and what it sees. */
+  /** Director surface: connection, turn log, triggers/placement, context/tracking, notes, advanced. */
   function renderDirectorView(): HTMLElement {
     const view = el("div", "lw-panel-view");
     view.dataset.lwView = "director";
     view.setAttribute("role", "tabpanel");
     view.setAttribute("aria-labelledby", "lw-tab-director");
 
+    // 1. Director connection (+ optional Strong Director tucked underneath)
     const core = el("section", "lw-setup"); core.setAttribute("aria-label", "Director connection");
     core.append(el("h2", "lw-section-title", "Default Director · cheap route"));
     const fields = el("div", "lw-fields"); fields.append(connectionField(), modelField()); core.append(fields);
@@ -1815,16 +2278,39 @@ export function setup(ctx: SpindleFrontendContext) {
     const test = button("Test Director", testDirector, true); test.dataset.lwTest = "";
     const testHint = el("div", "lw-hint lw-test-hint"); testHint.dataset.lwTestHint = "";
     testHint.id = "lw-test-hint"; test.setAttribute("aria-describedby", testHint.id);
-    actions.append(test, testHint); core.append(actions); view.append(core);
+    actions.append(test, testHint); core.append(actions);
 
-    const strong = el("section", "lw-setup"); strong.setAttribute("aria-label", "Strong Director target");
-    strong.append(el("h2", "lw-section-title", "Strong Director · optional"));
-    strong.append(el("p", "lw-hint", "Used when Jev’s model routing chooses strong. Leave both fields blank to use the default Director model."));
+    const hasStrongTarget = Boolean(draft.strongConnectionId || draft.strongModelOverride.trim());
+    const strong = el("details", "lw-details lw-sub-details");
+    strong.setAttribute("aria-label", "Strong Director target");
+    strong.open = strongDirectorOpen ?? hasStrongTarget;
+    strong.addEventListener("toggle", () => { strongDirectorOpen = strong.open; });
+    const strongSummary = el("summary");
+    const strongCopy = el("span", "lw-summary-copy");
+    strongCopy.append(
+      el("span", undefined, "Strong Director · optional"),
+      el("span", "lw-hint", hasStrongTarget ? "Configured for Jev model routing" : "Used only when Jev model routing chooses strong"),
+    );
+    strongSummary.append(strongCopy);
+    strong.append(strongSummary);
+    const strongBody = el("div", "lw-details-body");
+    strongBody.append(el("p", "lw-hint", "Leave both fields blank to use the default Director model."));
     const strongFields = el("div", "lw-fields");
-    strongFields.append(connectionField(true), modelField(true)); strong.append(strongFields);
-    view.append(strong);
+    strongFields.append(connectionField(true), modelField(true));
+    strongBody.append(strongFields);
+    strong.append(strongBody);
+    core.append(strong);
+    view.append(core);
 
-    const generation = el("section", "lw-section");
+    // 2. Recent Director turns (right below connection for quick inspection)
+    const runsWrap = el("div");
+    runsWrap.style.marginTop = "14px";
+    runsWrap.append(renderDirectorRunsSection());
+    view.append(runsWrap);
+
+    // 3. Triggers, prompt placement & cadence
+    const delivery = el("section", "lw-section");
+    delivery.append(el("h2", "lw-section-title", "Triggers, placement & cadence"));
     const options = el("fieldset", "lw-options");
     options.append(el("legend", "lw-section-title", "Run before"));
     for (const type of VISIBLE_GENERATION_TYPES) {
@@ -1834,28 +2320,116 @@ export function setup(ctx: SpindleFrontendContext) {
         ? [...draft.generationTypes, type] : draft.generationTypes.filter((item) => item !== type) }));
       label.append(input, el("span", undefined, LABELS[type])); options.append(label);
     }
-    generation.append(options); view.append(generation);
+    delivery.append(options);
 
-    const context = el("section", "lw-section"); context.append(el("h2", "lw-section-title", "Include in context"));
+    const deliveryFields = el("div", "lw-fields");
+    deliveryFields.style.marginTop = "14px";
+    deliveryFields.append(
+      field("Injection placement", selectControl(
+        draft.injectionPosition,
+        [
+          { value: "before_last_user", label: "Before last user message (Cache-friendly)" },
+          { value: "after_chat_history", label: "After chat history" },
+          { value: "depth", label: "At chat history depth" },
+          { value: "top", label: "Top of prompt (Legacy)" },
+        ],
+        "Injection placement",
+        (value) => mutate({ injectionPosition: value as InjectionPosition }, true),
+      ), "Keeps prefix prompt caches warm and improves recency adherence."),
+      field("Injection role", selectControl(
+        draft.injectionRole,
+        [
+          { value: "system", label: "System" },
+          { value: "user", label: "User" },
+        ],
+        "Injection role",
+        (value) => mutate({ injectionRole: value as InjectionRole }),
+      )),
+    );
+    if (draft.injectionPosition === "depth") {
+      deliveryFields.append(numberField(
+        "Injection depth",
+        "injectionDepth",
+        draft.injectionDepth,
+        0,
+        12,
+        1,
+        "Messages back from the end of chat history (0 = after the last message, 1 = before the last message).",
+      ));
+    }
+    deliveryFields.append(numberField(
+      "Run cadence (every N turns)",
+      "cadenceEveryNTurns",
+      draft.cadenceEveryNTurns,
+      1,
+      10,
+      1,
+      "1 runs every eligible turn; higher skips intermediate turns unless forced or steered with a one-shot note.",
+    ));
+    delivery.append(deliveryFields);
+    const pillSwitchWrap = el("div", "lw-context");
+    pillSwitchWrap.style.marginTop = "10px";
+    pillSwitchWrap.append(switchField(
+      "Show live progress pill in chat",
+      draft.showLivePhasePill,
+      (showLivePhasePill) => { mutate({ showLivePhasePill }); updateLivePhaseUI(); },
+      "Displays a compact status pill above the composer while LumiWorld is running.",
+    ));
+    delivery.append(pillSwitchWrap);
+    view.append(delivery);
+
+    // 4. Context & World tracking (canonical single home for all context & spatial switches)
+    const context = el("section", "lw-section"); context.append(el("h2", "lw-section-title", "Context & World tracking"));
     const contextRows = el("div", "lw-context");
     contextRows.append(
       switchField("Character", draft.includeCharacter, (includeCharacter) => mutate({ includeCharacter })),
       switchField("User persona", draft.includeUserPersona, (includeUserPersona) => mutate({ includeUserPersona })),
       switchField("Activated World Info", draft.includeWorldInfoEntries, (includeWorldInfoEntries) => mutate({ includeWorldInfoEntries })),
+      switchField(
+        "Long-term chat memories",
+        draft.includeChatMemories,
+        (includeChatMemories) => mutate({ includeChatMemories }),
+        "Includes semantically recalled past conversation chunks when Lumiverse chat vectorization is enabled.",
+      ),
+      switchField(
+        "Scene state ledger",
+        draft.injectWorldStateToDirector,
+        (injectWorldStateToDirector) => mutate({ injectWorldStateToDirector }),
+        "Send this chat’s saved World State summary to the Director.",
+      ),
+      switchField(
+        "Track physical space & postures",
+        draft.spatialTrackingEnabled,
+        (spatialTrackingEnabled) => mutate({ spatialTrackingEnabled }, true),
+        "Reconciles room zones, character positions, postures, facing, and props during each Director turn (0 extra LLM calls).",
+      ),
+      switchField(
+        "Bundle spatial continuity in Director block",
+        draft.injectSpatialInDirectorBlock,
+        (injectSpatialInDirectorBlock) => mutate({ injectSpatialInDirectorBlock }),
+        "Appends the reconciled [Physical Space & Blocking] anchor inside [LumiWorld Director] for the main chat model.",
+      ),
+      switchField(
+        "Sync space after each reply (background)",
+        draft.backgroundSpatialSync,
+        (backgroundSpatialSync) => mutate({ backgroundSpatialSync }),
+        "Optional lightweight async pass after each reply so the Zone Map updates immediately, even on skipped turns.",
+      ),
     ); context.append(contextRows); view.append(context);
 
+    // 5. Global Director notes
     const notes = el("details", "lw-details"); notes.open = notesOpen;
     notes.addEventListener("toggle", () => { notesOpen = notes.open; });
     const notesSummary = el("summary"); const notesCopy = el("span", "lw-summary-copy");
-    const notesHint = el("span", "lw-hint", draft.additionalNotes.trim() ? "Your extra guidance" : "Optional guidance for the next reply");
+    const notesHint = el("span", "lw-hint", draft.additionalNotes.trim() ? "Shared across all chats" : "Optional global guidance for every chat");
     notesHint.dataset.lwNotesHint = "";
-    notesCopy.append(el("span", undefined, "Director notes"), notesHint);
+    notesCopy.append(el("span", undefined, "Global Director notes"), notesHint);
     notesSummary.append(notesCopy); notes.append(notesSummary);
     const notesBody = el("div", "lw-details-body");
-    notesBody.append(textAreaField("Private guidance", "additionalNotes", draft.additionalNotes));
+    notesBody.append(textAreaField("Private guidance (all chats)", "additionalNotes", draft.additionalNotes));
     notes.append(notesBody); view.append(notes);
 
-    // Director request settings and templates belong here rather than in Jev.
+    // 6. Advanced settings & Prompt templates
     const advanced = el("details", "lw-details"); advanced.open = advancedOpen;
     advanced.addEventListener("toggle", () => { advancedOpen = advanced.open; });
     const advancedSummary = el("summary"); const advancedCopy = el("span", "lw-summary-copy");
@@ -1914,28 +2488,734 @@ export function setup(ctx: SpindleFrontendContext) {
     return view;
   }
 
-  /** Jev surface: what Jev is, how each gate behaves, and what it decided. */
+  function renderDirectorRunsSection(): HTMLElement {
+    const runs = (state?.runs ?? []).filter((run) => run.channel !== "world_agent");
+    return collapsible({
+      title: "Recent Director turns",
+      badge: runs.length ? `${runs.length}` : undefined,
+      expanded: runsOpen,
+      onToggle: (next) => { runsOpen = next; },
+      className: "lw-card-details",
+    }, (body) => {
+      if (!runs.length) {
+        body.append(el("p", "lw-hint", "Generate a reply (or run Test Director) to inspect recent Director notes, latency, and injection placement here."));
+        return;
+      }
+      const list = el("div", "lw-run-list");
+      for (const run of runs.slice(0, 12)) {
+        const card = el("div", "lw-run-card");
+        const head = el("div", "lw-run-head");
+        const left = el("div", "lw-diag-strip");
+        const tone = run.status === "success" || run.status === "test_success" ? "success"
+          : run.status === "skipped" ? "neutral" : "error";
+        left.append(pill(run.status.replace("_", " "), tone));
+        if (run.generationType) left.append(el("span", "lw-badge", run.generationType));
+        if (run.model) left.append(el("span", "lw-badge", run.model));
+        if (run.durationMs != null) left.append(el("span", "lw-badge", `${Math.round(run.durationMs)}ms`));
+        if (run.injectionPosition) {
+          left.append(el("span", "lw-badge", `${run.injectionPosition}${run.injectionIndex != null ? ` @#${run.injectionIndex}` : ""}`));
+        }
+        const time = el("span", "lw-diag-time", new Date(run.timestamp).toLocaleTimeString());
+        head.append(left, time);
+        card.append(head);
+
+        const text = run.trace?.finalDirective ?? run.directivePreview ?? run.error ?? "No directive produced.";
+        card.append(el("p", "lw-run-preview", text));
+
+        if (run.trace?.finalDirective || run.directivePreview) {
+          const actions = el("div", "lw-item-actions");
+          const copyBtn = button("Copy note", () => {
+            const note = run.trace?.finalDirective ?? run.directivePreview ?? "";
+            try {
+              void navigator.clipboard?.writeText(note);
+              showNotice({ tone: "success", text: "Copied Director note." }, 2500);
+            } catch {
+              showNotice({ tone: "warning", text: "Clipboard unavailable in this environment." }, 3000);
+            }
+          });
+          actions.append(copyBtn);
+          card.append(actions);
+        }
+        list.append(card);
+      }
+      body.append(list);
+    });
+  }
+
+  /** World surface: editable, lockable per-chat scene state ledger. */
+  function renderWorldView(): HTMLElement {
+    const view = el("div", "lw-panel-view");
+    view.dataset.lwView = "world";
+    view.setAttribute("role", "tabpanel");
+    view.setAttribute("aria-labelledby", "lw-tab-world");
+
+    const chatId = currentChatId();
+    if (!chatId) {
+      const empty = el("section", "lw-world-card");
+      empty.append(
+        el("h2", "lw-section-title", "No active chat"),
+        el("p", "lw-hint", "World State is tracked per chat and synced across swipes, deletions, and chat forks. Open a chat to view or edit its scene ledger."),
+      );
+      view.append(empty);
+      return view;
+    }
+
+    const ws: WorldState = state?.worldState ?? defaultWorldState();
+    const lockBtn = (fieldKey: WorldStateLockKey, label: string): HTMLButtonElement => {
+      const locked = Boolean(ws.lockedFields?.[fieldKey]);
+      const btn = el("button", "lw-lock-btn", locked ? "Locked" : "Lock");
+      btn.type = "button";
+      btn.dataset.locked = String(locked);
+      btn.dataset.lwLock = fieldKey;
+      btn.setAttribute("aria-pressed", String(locked));
+      btn.setAttribute("aria-label", `${locked ? "Unlock" : "Lock"} ${label}`);
+      btn.title = locked ? "Manual lock active: automatic updates will not overwrite this field." : "Lock this field against automatic updates.";
+      btn.addEventListener("click", () => sendWorldEdit(chatId, { toggleLock: { field: fieldKey, locked: !locked } }));
+      return btn;
+    };
+
+    // 1. Overview: Location, Tension, Danger, In-world Clock
+    const overview = el("section", "lw-world-card");
+    const locHead = el("div", "lw-world-head");
+    locHead.append(el("h2", "lw-section-title", "Location"), lockBtn("location", "location"));
+    const locInput = textInput(ws.location ?? "", "Where is the scene taking place?", "Scene location", () => {});
+    locInput.dataset.lwWorldLocation = "";
+    locInput.addEventListener("change", () => sendWorldEdit(chatId, { location: locInput.value.trim() || null }));
+    overview.append(locHead, locInput);
+
+    const meters = el("div", "lw-world-meters");
+    const meterBox = (title: string, fieldKey: "tension" | "danger", value: number): HTMLElement => {
+      const box = el("div", "lw-meter-box");
+      const h = el("div", "lw-world-head");
+      h.append(el("span", "lw-control-title", title), lockBtn(fieldKey, title.toLowerCase()));
+      const step = el("div", "lw-stepper");
+      const dec = button("−", () => sendWorldEdit(chatId, { [fieldKey]: Math.max(0, value - 1) }));
+      dec.setAttribute("aria-label", `Decrease ${title.toLowerCase()}`);
+      dec.disabled = value <= 0;
+      const val = el("span", "lw-stepper-val", `${value}/5`);
+      val.dataset[`lwWorld${title}`] = String(value);
+      const inc = button("+", () => sendWorldEdit(chatId, { [fieldKey]: Math.min(5, value + 1) }));
+      inc.setAttribute("aria-label", `Increase ${title.toLowerCase()}`);
+      inc.disabled = value >= 5;
+      step.append(dec, val, inc);
+      box.append(h, step);
+      return box;
+    };
+    meters.append(meterBox("Tension", "tension", ws.tension), meterBox("Danger", "danger", ws.danger));
+    overview.append(meters);
+
+    const clockHead = el("div", "lw-world-head");
+    clockHead.append(el("span", "lw-control-title", `In-world clock · +${formatClockMinutes(ws.clockMinutes)}`), lockBtn("clockMinutes", "clock"));
+    const clockBtns = el("div", "lw-preset-pills");
+    clockBtns.append(
+      button("+15m", () => sendWorldEdit(chatId, { clockAdvanceMinutes: 15 })),
+      button("+1h", () => sendWorldEdit(chatId, { clockAdvanceMinutes: 60 })),
+      button("+1d", () => sendWorldEdit(chatId, { clockAdvanceMinutes: 1440 })),
+      button("Zero clock", () => sendWorldEdit(chatId, { clockMinutes: 0 })),
+    );
+    overview.append(clockHead, clockBtns);
+    view.append(overview);
+
+    // 1b. Physical Space & Blocking (Visual Zone Map + Character Postures)
+    const space = ws.space ?? defaultPhysicalSpace();
+    const spaceCard = el("section", "lw-world-card");
+    spaceCard.dataset.lwSpaceSection = "";
+    const spaceHead = el("div", "lw-world-head");
+    const spaceTitleRow = el("div", "lw-scene-strip-badges");
+    spaceTitleRow.append(el("h2", "lw-section-title", `Physical space & blocking (${space.actors.length})`));
+    if (!draft.spatialTrackingEnabled) {
+      const offBtn = button("Tracking off · Settings", () => activateView("director"));
+      offBtn.className = "lw-lock-btn";
+      offBtn.title = "Enable physical space tracking in the Director tab.";
+      spaceTitleRow.append(offBtn);
+    }
+    spaceHead.append(spaceTitleRow, lockBtn("space", "physical space layout"));
+    spaceCard.append(spaceHead);
+
+    const layoutInput = el("textarea", "lw-textarea");
+    layoutInput.value = space.layoutNotes;
+    layoutInput.placeholder = "Room layout, distances, exits, barriers (e.g. Oak desk faces doorway across a 12ft rug; window jammed)…";
+    layoutInput.setAttribute("aria-label", "Physical layout notes");
+    layoutInput.dataset.lwSpaceLayout = "";
+    layoutInput.style.minHeight = "56px";
+    layoutInput.addEventListener("change", () => sendWorldEdit(chatId, { setLayoutNotes: layoutInput.value.trim() || null }));
+    spaceCard.append(field("Layout & barriers", layoutInput));
+
+    // Visual Zone Map: group actors & props by zone
+    const orderedZones: string[] = [...space.zones];
+    const seenZones = new Set(orderedZones.map((z) => z.toLowerCase()));
+    for (const actor of space.actors) {
+      if (actor.zone && !seenZones.has(actor.zone.toLowerCase())) {
+        orderedZones.push(actor.zone);
+        seenZones.add(actor.zone.toLowerCase());
+      }
+    }
+    for (const obj of space.objects) {
+      if (obj.zone && !seenZones.has(obj.zone.toLowerCase())) {
+        orderedZones.push(obj.zone);
+        seenZones.add(obj.zone.toLowerCase());
+      }
+    }
+    const unassignedActors = space.actors.filter((actor) => !actor.zone);
+    const unassignedObjects = space.objects.filter((obj) => !obj.zone);
+
+    const renderActorCard = (actor: SpatialActor): HTMLElement => {
+      const card = el("div", "lw-actor-card");
+      card.dataset.lwActor = actor.id;
+      const head = el("div", "lw-actor-head");
+      const idRow = el("div", "lw-actor-id");
+      const initials = actor.name.split(/\s+/).map((part) => part[0] ?? "").join("").slice(0, 2).toUpperCase() || "?";
+      idRow.append(el("span", "lw-avatar", initials), el("span", "lw-actor-name", actor.name));
+
+      const controls = el("div", "lw-item-actions");
+      const aLock = el("button", "lw-lock-btn", actor.locked ? "Locked" : "Lock");
+      aLock.type = "button";
+      aLock.dataset.locked = String(Boolean(actor.locked));
+      aLock.dataset.lwActorLock = actor.id;
+      aLock.setAttribute("aria-pressed", String(Boolean(actor.locked)));
+      aLock.setAttribute("aria-label", `${actor.locked ? "Unlock" : "Lock"} ${actor.name} position`);
+      aLock.addEventListener("click", () => sendWorldEdit(chatId, { toggleActorLock: { id: actor.id, locked: !actor.locked } }));
+
+      const editBtn = button(editingActorId === actor.id ? "Close" : "Edit", () => {
+        editingActorId = editingActorId === actor.id ? null : actor.id;
+        render();
+      });
+      editBtn.setAttribute("aria-label", `Edit ${actor.name} posture`);
+      const remBtn = button("×", () => sendWorldEdit(chatId, { removeActor: actor.id }));
+      remBtn.setAttribute("aria-label", `Remove ${actor.name} position`);
+      controls.append(aLock, editBtn, remBtn);
+      head.append(idRow, controls);
+      card.append(head);
+
+      const meta = el("div", "lw-actor-meta");
+      if (actor.posture) {
+        const line = el("div");
+        line.append(el("strong", undefined, "Posture: "), document.createTextNode(actor.posture));
+        meta.append(line);
+      }
+      if (actor.orientation) {
+        const line = el("div");
+        line.append(el("strong", undefined, "Facing: "), document.createTextNode(actor.orientation));
+        meta.append(line);
+      }
+      if (actor.holding) {
+        const line = el("div");
+        line.append(el("strong", undefined, "Holding: "), document.createTextNode(actor.holding));
+        meta.append(line);
+      }
+      if (!meta.childElementCount) meta.append(el("div", undefined, "No posture details yet."));
+      card.append(meta);
+
+      if (orderedZones.length > 0 && editingActorId !== actor.id) {
+        const bar = el("div", "lw-actor-bar");
+        const moveSel = el("select", "lw-select");
+        moveSel.setAttribute("aria-label", `Move ${actor.name} to zone`);
+        moveSel.dataset.lwActorMove = actor.id;
+        const noneOpt = el("option", undefined, "Unassigned");
+        noneOpt.value = "";
+        noneOpt.selected = !actor.zone;
+        moveSel.append(noneOpt);
+        for (const z of orderedZones) {
+          const opt = el("option", undefined, z);
+          opt.value = z;
+          opt.selected = actor.zone.toLowerCase() === z.toLowerCase();
+          moveSel.append(opt);
+        }
+        moveSel.addEventListener("change", () => sendWorldEdit(chatId, {
+          upsertActor: { id: actor.id, name: actor.name, zone: moveSel.value },
+        }));
+        bar.append(moveSel);
+        card.append(bar);
+      }
+
+      if (editingActorId === actor.id) {
+        const editBox = el("div", "lw-actor-edit");
+        const zoneIn = textInput(actor.zone, "Zone (e.g. Oak desk)", `${actor.name} zone`, () => {});
+        const postureIn = textInput(actor.posture, "Posture (e.g. sitting, leaning forward)", `${actor.name} posture`, () => {});
+        const orientIn = textInput(actor.orientation, "Facing / proximity (e.g. facing door, arm's reach)", `${actor.name} orientation`, () => {});
+        const holdIn = textInput(actor.holding, "Holding / contact (e.g. brass lantern)", `${actor.name} holding`, () => {});
+        const saveRow = el("div", "lw-actor-bar");
+        saveRow.append(
+          button("Save", () => {
+            editingActorId = null;
+            sendWorldEdit(chatId, {
+              upsertActor: {
+                id: actor.id,
+                name: actor.name,
+                zone: zoneIn.value.trim(),
+                posture: postureIn.value.trim(),
+                orientation: orientIn.value.trim(),
+                holding: holdIn.value.trim(),
+              },
+            });
+          }, true),
+          button("Cancel", () => { editingActorId = null; render(); }),
+        );
+        editBox.append(zoneIn, postureIn, orientIn, holdIn, saveRow);
+        card.append(editBox);
+      }
+      return card;
+    };
+
+    if (orderedZones.length || unassignedActors.length || unassignedObjects.length) {
+      const mapGrid = el("div", "lw-space-map");
+      mapGrid.dataset.lwSpaceMap = "";
+
+      for (const zone of orderedZones) {
+        const key = zone.toLowerCase();
+        const tile = el("div", "lw-zone-tile");
+        tile.dataset.lwZoneTile = zone;
+        const zActors = space.actors.filter((a) => a.zone.toLowerCase() === key);
+        const zObjects = space.objects.filter((o) => o.zone.toLowerCase() === key);
+        const zHead = el("div", "lw-zone-head");
+        zHead.append(el("span", "lw-zone-title", `${zone} (${zActors.length})`));
+        const delZone = button("×", () => sendWorldEdit(chatId, { removeZone: zone }));
+        delZone.setAttribute("aria-label", `Remove zone ${zone}`);
+        zHead.append(delZone);
+        tile.append(zHead);
+
+        if (zActors.length) {
+          for (const actor of zActors) tile.append(renderActorCard(actor));
+        } else {
+          tile.append(el("p", "lw-hint", "Empty zone"));
+        }
+
+        if (zObjects.length) {
+          const props = el("div", "lw-prop-list");
+          for (const obj of zObjects) {
+            const chip = el("span", "lw-chip");
+            chip.append(el("span", undefined, obj.state ? `${obj.name} · ${obj.state}` : obj.name));
+            const rem = el("button", undefined, "×");
+            rem.type = "button";
+            rem.setAttribute("aria-label", `Remove prop ${obj.name}`);
+            rem.addEventListener("click", () => sendWorldEdit(chatId, { removeObject: obj.id }));
+            chip.append(rem);
+            props.append(chip);
+          }
+          tile.append(props);
+        }
+        mapGrid.append(tile);
+      }
+
+      if (unassignedActors.length || unassignedObjects.length) {
+        const tile = el("div", "lw-zone-tile");
+        tile.dataset.unassigned = "true";
+        tile.dataset.lwZoneTile = "__unassigned__";
+        tile.append(el("span", "lw-zone-title", `Unassigned (${unassignedActors.length})`));
+        for (const actor of unassignedActors) tile.append(renderActorCard(actor));
+        if (unassignedObjects.length) {
+          const props = el("div", "lw-prop-list");
+          for (const obj of unassignedObjects) {
+            const chip = el("span", "lw-chip");
+            chip.append(el("span", undefined, obj.state ? `${obj.name} · ${obj.state}` : obj.name));
+            const rem = el("button", undefined, "×");
+            rem.type = "button";
+            rem.setAttribute("aria-label", `Remove prop ${obj.name}`);
+            rem.addEventListener("click", () => sendWorldEdit(chatId, { removeObject: obj.id }));
+            chip.append(rem);
+            props.append(chip);
+          }
+          tile.append(props);
+        }
+        mapGrid.append(tile);
+      }
+
+      spaceCard.append(mapGrid);
+    } else {
+      spaceCard.append(el("p", "lw-hint", "No zones or character positions tracked yet. Add zones below or generate a reply to populate the map automatically."));
+    }
+
+    // Inline Add Zone
+    const zoneAdd = el("div", "lw-inline-add");
+    const zoneInput = textInput("", "Add zone (e.g. Bay window, Bar counter)…", "Add spatial zone", () => {});
+    zoneInput.dataset.lwAddZoneInput = "";
+    const submitZone = () => {
+      const val = zoneInput.value.trim();
+      if (!val) return;
+      zoneInput.value = "";
+      sendWorldEdit(chatId, { addZone: val });
+    };
+    zoneInput.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") { e.preventDefault(); submitZone(); } });
+    zoneAdd.append(zoneInput, button("Add zone", submitZone));
+    spaceCard.append(zoneAdd);
+
+    // Quick add buttons for Character Position and Prop
+    const addBtns = el("div", "lw-preset-pills");
+    addBtns.append(
+      button(addActorOpen ? "Hide character form" : "+ Character position", () => { addActorOpen = !addActorOpen; render(); }),
+      button(addPropOpen ? "Hide prop form" : "+ Prop / item", () => { addPropOpen = !addPropOpen; render(); }),
+    );
+    spaceCard.append(addBtns);
+
+    if (addActorOpen) {
+      const form = el("div", "lw-space-subform");
+      const nameIn = textInput("", "Character name (including player)…", "New actor name", () => {});
+      const zoneIn = textInput("", "Zone (e.g. Oak desk)", "New actor zone", () => {});
+      const postureIn = textInput("", "Posture (e.g. seated, arms crossed)", "New actor posture", () => {});
+      const orientIn = textInput("", "Facing / proximity (e.g. facing door)", "New actor orientation", () => {});
+      const holdIn = textInput("", "Holding / contact (optional)", "New actor holding", () => {});
+      const addActorBtn = button("Add character position", () => {
+        const name = nameIn.value.trim();
+        if (!name) return;
+        addActorOpen = false;
+        sendWorldEdit(chatId, {
+          upsertActor: {
+            name,
+            zone: zoneIn.value.trim(),
+            posture: postureIn.value.trim(),
+            orientation: orientIn.value.trim(),
+            holding: holdIn.value.trim(),
+          },
+        });
+      }, true);
+      form.append(nameIn, zoneIn, postureIn, orientIn, holdIn, addActorBtn);
+      spaceCard.append(form);
+    }
+
+    if (addPropOpen) {
+      const form = el("div", "lw-space-subform");
+      const nameIn = textInput("", "Prop name (e.g. Brass lantern)", "New prop name", () => {});
+      const zoneIn = textInput("", "Zone (e.g. Oak desk)", "New prop zone", () => {});
+      const stateIn = textInput("", "State (e.g. lit, locked, shattered)", "New prop state", () => {});
+      const addPropBtn = button("Add prop", () => {
+        const name = nameIn.value.trim();
+        if (!name) return;
+        addPropOpen = false;
+        sendWorldEdit(chatId, {
+          upsertObject: { name, zone: zoneIn.value.trim(), state: stateIn.value.trim() },
+        });
+      }, true);
+      form.append(nameIn, zoneIn, stateIn, addPropBtn);
+      spaceCard.append(form);
+    }
+
+    view.append(spaceCard);
+
+    // 1c. Steer this chat (per-chat one-shot steer, chat notes, and force-next-reply)
+    const chatCard = el("section", "lw-chat-card");
+    chatCard.setAttribute("aria-label", "Active chat controls");
+    const steerHead = el("div", "lw-chat-card-head");
+    steerHead.append(el("h2", "lw-section-title", "Steer this chat"));
+    const forceBtn = button(
+      chatNotesDraft.forceNextTurn ? "Forcing next reply ✓" : "Direct next reply",
+      () => {
+        const nextForce = !chatNotesDraft.forceNextTurn;
+        chatNotesDraft = { ...chatNotesDraft, forceNextTurn: nextForce };
+        send({ type: "force_next_turn", chatId, enabled: nextForce });
+        render();
+      },
+      chatNotesDraft.forceNextTurn,
+    );
+    forceBtn.className = "lw-button lw-force-btn";
+    forceBtn.dataset.lwForceNext = "";
+    forceBtn.dataset.active = String(chatNotesDraft.forceNextTurn);
+    forceBtn.title = "Guarantee the Director runs on the very next reply, bypassing cadence and Jev smart skipping.";
+    steerHead.append(forceBtn);
+    chatCard.append(steerHead);
+
+    const oneShotInput = el("textarea", "lw-textarea");
+    oneShotInput.value = chatNotesDraft.oneShotNote;
+    oneShotInput.placeholder = "Private steer for the very next reply only (clears automatically after it lands)…";
+    oneShotInput.setAttribute("aria-label", "One-shot next-turn guidance");
+    oneShotInput.dataset.lwOneShotNote = "";
+    oneShotInput.style.minHeight = "56px";
+    oneShotInput.addEventListener("input", () => scheduleChatNotesSave(chatId, { oneShotNote: oneShotInput.value }));
+    chatCard.append(field(
+      chatNotesDraft.oneShotNote.trim() ? "One-shot note · queued for next reply" : "One-shot note (next reply only)",
+      oneShotInput,
+    ));
+
+    const chatNotesInput = el("textarea", "lw-textarea");
+    chatNotesInput.value = chatNotesDraft.chatNotes;
+    chatNotesInput.placeholder = "Standing notes for this story only (isolated per chat)…";
+    chatNotesInput.setAttribute("aria-label", "Chat Director notes");
+    chatNotesInput.dataset.lwChatNotes = "";
+    chatNotesInput.style.minHeight = "62px";
+    chatNotesInput.addEventListener("input", () => scheduleChatNotesSave(chatId, { chatNotes: chatNotesInput.value }));
+    chatCard.append(field("Chat notes (this story)", chatNotesInput));
+    view.append(chatCard);
+
+    const isLedgerExpanded = (key: string, populated: boolean): boolean => worldSectionOpen.get(key) ?? populated;
+
+    // 2. Present Cast (collapsible — auto-open when populated)
+    view.append(collapsible({
+      title: "Present cast",
+      badge: `${ws.characters.length}`,
+      badgeTone: ws.characters.length ? "primary" : "neutral",
+      expanded: isLedgerExpanded("cast", ws.characters.length > 0),
+      onToggle: (open) => { worldSectionOpen.set("cast", open); },
+      className: "lw-card-details",
+    }, (castCard) => {
+      const castHead = el("div", "lw-world-head");
+      castHead.append(el("span", "lw-hint", "Characters currently in the scene."), lockBtn("characters", "present cast"));
+      castCard.append(castHead);
+      if (ws.characters.length) {
+        const chips = el("div", "lw-chip-list");
+        for (const name of ws.characters) {
+          const chip = el("span", "lw-chip");
+          chip.append(el("span", undefined, name));
+          const rem = el("button", undefined, "×");
+          rem.type = "button";
+          rem.setAttribute("aria-label", `Remove ${name}`);
+          rem.addEventListener("click", () => sendWorldEdit(chatId, { removeCharacter: name }));
+          chip.append(rem);
+          chips.append(chip);
+        }
+        castCard.append(chips);
+      } else {
+        castCard.append(el("p", "lw-hint", "No present NPCs tracked yet."));
+      }
+      const castAdd = el("div", "lw-inline-add");
+      const castInput = textInput("", "Add character name…", "Add character to scene", () => {});
+      const submitCast = () => {
+        const val = castInput.value.trim();
+        if (!val) return;
+        castInput.value = "";
+        sendWorldEdit(chatId, { addCharacter: val });
+      };
+      castInput.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") { e.preventDefault(); submitCast(); } });
+      castAdd.append(castInput, button("Add", submitCast));
+      castCard.append(castAdd);
+    }));
+
+    // 3. Story Threads (collapsible — auto-open when populated)
+    const openThreadCount = ws.threads.filter((t) => t.status === "open").length;
+    view.append(collapsible({
+      title: "Story threads",
+      badge: openThreadCount ? `${openThreadCount} open` : `${ws.threads.length}`,
+      badgeTone: openThreadCount ? "primary" : "neutral",
+      expanded: isLedgerExpanded("threads", ws.threads.length > 0),
+      onToggle: (open) => { worldSectionOpen.set("threads", open); },
+      className: "lw-card-details",
+    }, (threadsCard) => {
+      if (ws.threads.length) {
+        const list = el("div", "lw-item-list");
+        for (const thread of ws.threads) {
+          const row = el("div", "lw-item-row");
+          row.dataset.muted = String(thread.status === "resolved" || thread.status === "abandoned");
+          row.append(el("span", "lw-item-label", thread.label));
+          const actions = el("div", "lw-item-actions");
+          const statusSel = el("select", "lw-select");
+          statusSel.setAttribute("aria-label", `Status for ${thread.label}`);
+          for (const st of ["open", "dormant", "resolved", "abandoned"] as const) {
+            const opt = el("option", undefined, st);
+            opt.value = st;
+            opt.selected = thread.status === st;
+            statusSel.append(opt);
+          }
+          statusSel.addEventListener("change", () => sendWorldEdit(chatId, {
+            setThreadStatus: { id: thread.id, status: statusSel.value as SceneThread["status"] },
+          }));
+          const del = button("×", () => sendWorldEdit(chatId, { removeThread: thread.id }));
+          del.setAttribute("aria-label", `Remove thread ${thread.label}`);
+          actions.append(statusSel, del);
+          row.append(actions);
+          list.append(row);
+        }
+        threadsCard.append(list);
+      } else {
+        threadsCard.append(el("p", "lw-hint", "No story threads tracked yet."));
+      }
+      const threadAdd = el("div", "lw-inline-add");
+      const threadInput = textInput("", "Add story thread…", "Add story thread", () => {});
+      const submitThread = () => {
+        const val = threadInput.value.trim();
+        if (!val) return;
+        threadInput.value = "";
+        sendWorldEdit(chatId, { addThread: val });
+      };
+      threadInput.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") { e.preventDefault(); submitThread(); } });
+      threadAdd.append(threadInput, button("Add", submitThread));
+      threadsCard.append(threadAdd);
+    }));
+
+    // 4. Open Hooks (collapsible — auto-open when populated)
+    const activeHookCount = ws.hooks.filter((h) => !h.stale).length;
+    view.append(collapsible({
+      title: "Open hooks",
+      badge: `${activeHookCount || ws.hooks.length}`,
+      badgeTone: activeHookCount ? "warning" : "neutral",
+      expanded: isLedgerExpanded("hooks", ws.hooks.length > 0),
+      onToggle: (open) => { worldSectionOpen.set("hooks", open); },
+      className: "lw-card-details",
+    }, (hooksCard) => {
+      if (ws.hooks.length) {
+        const list = el("div", "lw-item-list");
+        for (const hook of ws.hooks) {
+          const row = el("div", "lw-item-row");
+          row.dataset.muted = String(hook.stale);
+          row.append(el("span", "lw-item-label", hook.label));
+          const actions = el("div", "lw-item-actions");
+          actions.append(
+            button(hook.stale ? "Reopen" : "Mark stale", () => sendWorldEdit(chatId, { toggleHookStale: hook.id })),
+            button("×", () => sendWorldEdit(chatId, { removeHook: hook.id })),
+          );
+          row.append(actions);
+          list.append(row);
+        }
+        hooksCard.append(list);
+      } else {
+        hooksCard.append(el("p", "lw-hint", "No open hooks tracked yet."));
+      }
+      const hookAdd = el("div", "lw-inline-add");
+      const hookInput = textInput("", "Add open hook…", "Add open hook", () => {});
+      const submitHook = () => {
+        const val = hookInput.value.trim();
+        if (!val) return;
+        hookInput.value = "";
+        sendWorldEdit(chatId, { addHook: val });
+      };
+      hookInput.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") { e.preventDefault(); submitHook(); } });
+      hookAdd.append(hookInput, button("Add", submitHook));
+      hooksCard.append(hookAdd);
+    }));
+
+    // 5. Offscreen Pressures (collapsible — auto-open when populated)
+    const activePressureCount = ws.offscreenPressures.filter((p) => p.status === "active").length;
+    view.append(collapsible({
+      title: "Offscreen pressures",
+      badge: `${activePressureCount || ws.offscreenPressures.length}`,
+      badgeTone: activePressureCount ? "warning" : "neutral",
+      expanded: isLedgerExpanded("pressures", ws.offscreenPressures.length > 0),
+      onToggle: (open) => { worldSectionOpen.set("pressures", open); },
+      className: "lw-card-details",
+    }, (pressuresCard) => {
+      if (ws.offscreenPressures.length) {
+        const list = el("div", "lw-item-list");
+        for (const pressure of ws.offscreenPressures) {
+          const row = el("div", "lw-item-row");
+          row.dataset.muted = String(pressure.status === "resolved");
+          row.append(el("span", "lw-item-label", pressure.label));
+          const actions = el("div", "lw-item-actions");
+          const nextStatus = pressure.status === "active" ? "resolved" : "active";
+          actions.append(
+            button(pressure.status === "active" ? "Resolve" : "Reactivate", () => sendWorldEdit(chatId, {
+              setPressureStatus: { id: pressure.id, status: nextStatus },
+            })),
+            button("×", () => sendWorldEdit(chatId, { removePressure: pressure.id })),
+          );
+          row.append(actions);
+          list.append(row);
+        }
+        pressuresCard.append(list);
+      } else {
+        pressuresCard.append(el("p", "lw-hint", "No offscreen pressures or ticking clocks tracked yet."));
+      }
+      const pressureAdd = el("div", "lw-inline-add");
+      const pressureInput = textInput("", "Add offscreen pressure or faction move…", "Add offscreen pressure", () => {});
+      const submitPressure = () => {
+        const val = pressureInput.value.trim();
+        if (!val) return;
+        pressureInput.value = "";
+        sendWorldEdit(chatId, { addPressure: val });
+      };
+      pressureInput.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") { e.preventDefault(); submitPressure(); } });
+      pressureAdd.append(pressureInput, button("Add", submitPressure));
+      pressuresCard.append(pressureAdd);
+    }));
+
+    // 6. Relationships (collapsible — auto-open when populated)
+    view.append(collapsible({
+      title: "Relationships",
+      badge: `${ws.relationships.length}`,
+      badgeTone: ws.relationships.length ? "primary" : "neutral",
+      expanded: isLedgerExpanded("relationships", ws.relationships.length > 0),
+      onToggle: (open) => { worldSectionOpen.set("relationships", open); },
+      className: "lw-card-details",
+    }, (relCard) => {
+      if (ws.relationships.length) {
+        const list = el("div", "lw-item-list");
+        for (const rel of ws.relationships) {
+          const row = el("div", "lw-item-row");
+          const sign = rel.stance > 0 ? `+${rel.stance}` : String(rel.stance);
+          const tone = rel.stance > 0 ? "success" : rel.stance < 0 ? "error" : "neutral";
+          const labelWrap = el("div", "lw-scene-strip-badges");
+          labelWrap.append(el("span", "lw-item-label", rel.character), pill(sign, tone));
+          const actions = el("div", "lw-item-actions");
+          actions.append(
+            button("−", () => sendWorldEdit(chatId, { setRelationship: { character: rel.character, stance: rel.stance, delta: -1 } })),
+            button("+", () => sendWorldEdit(chatId, { setRelationship: { character: rel.character, stance: rel.stance, delta: 1 } })),
+            button("×", () => sendWorldEdit(chatId, { removeRelationship: rel.character })),
+          );
+          row.append(labelWrap, actions);
+          list.append(row);
+        }
+        relCard.append(list);
+      } else {
+        relCard.append(el("p", "lw-hint", "No character relationship shifts recorded yet."));
+      }
+      const relAdd = el("div", "lw-inline-add");
+      const relInput = textInput("", "Add character name…", "Add relationship character", () => {});
+      const submitRel = () => {
+        const val = relInput.value.trim();
+        if (!val) return;
+        relInput.value = "";
+        sendWorldEdit(chatId, { setRelationship: { character: val, stance: 0 } });
+      };
+      relInput.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") { e.preventDefault(); submitRel(); } });
+      relAdd.append(relInput, button("Add", submitRel));
+      relCard.append(relAdd);
+    }));
+
+    // 7. Timeline & Reset
+    const timelineCard = el("section", "lw-world-card");
+    const checkpoints = state?.worldCheckpointCount ?? 0;
+    timelineCard.append(
+      el("p", "lw-hint", `${checkpoints} timeline checkpoint${checkpoints === 1 ? "" : "s"} saved. World State automatically syncs across swipes, message deletions, and chat forks.`),
+    );
+    const resetBtn = button(pendingWorldReset ? "Confirm reset scene state" : "Reset scene state", async () => {
+      if (typeof ctx.ui?.showConfirm === "function") {
+        const res = await ctx.ui.showConfirm({
+          title: "Reset Scene State",
+          message: "Clear LumiWorld’s saved scene state and timeline checkpoints for this chat?",
+          variant: "danger",
+          confirmLabel: "Reset",
+        });
+        if (!res?.confirmed) return;
+        pendingWorldReset = false;
+        send({ type: "reset_world_state", chatId });
+        return;
+      }
+      if (!pendingWorldReset) {
+        pendingWorldReset = true;
+        render();
+        return;
+      }
+      pendingWorldReset = false;
+      send({ type: "reset_world_state", chatId });
+    });
+    resetBtn.dataset.lwResetWorld = "";
+    timelineCard.append(resetBtn);
+    view.append(timelineCard);
+
+    return view;
+  }
+
+  /** Jev surface: Last turn + Quick presets on top, collapsible Connection/Context, Decisions, Advanced below. */
   function renderJevView(): HTMLElement {
     const view = el("div", "lw-panel-view");
     view.dataset.lwView = "jev";
     view.setAttribute("role", "tabpanel");
     view.setAttribute("aria-labelledby", "lw-tab-jev");
 
-    const head = el("div", "lw-view-head");
-    const copy = el("div", "lw-row-copy");
-    const line = el("div", "lw-title-row");
-    line.append(el("h2", "lw-view-title", "Jev"));
-    const statusSlot = el("span");
-    statusSlot.dataset.lwJevStatus = "";
-    line.append(statusSlot);
-    copy.append(line, el("p", "lw-view-intro",
-      "Jev decides whether a turn needs the Director, then verifies the draft before it reaches your reply."));
-    head.append(copy);
-    view.append(head);
+    if (!draft.jev.enabled) {
+      const panel = el("div", "lw-panel");
+      panel.dataset.active = "false";
+      const card = el("div", "lw-control-card");
+      card.append(el("div", "lw-panel-soon",
+        "Jev is off. LumiWorld runs as the Director-only baseline: one Director call per selected reply type, with no extra Decision calls."));
+      panel.append(card);
+      view.append(panel);
+      view.append(diagnosticsSection());
+      view.append(gatesSection());
+      return view;
+    }
 
-    view.append(jevSection());
-    view.append(gatesSection());
     view.append(diagnosticsSection());
+    view.append(jevPresetsCard());
+    view.append(jevConnectionSection());
+    view.append(gatesSection());
+    view.append(jevAdvancedSection());
     return view;
   }
 
@@ -1943,11 +3223,50 @@ export function setup(ctx: SpindleFrontendContext) {
     const message = payload as BackendToFrontend;
     if (message.type === "state") {
       state = message.state;
+      livePhase = message.state.livePhase ?? null;
+      if (!chatNotesSaveTimer) chatNotesDraft = message.state.chatNotes ? { ...message.state.chatNotes } : { ...DEFAULT_CHAT_NOTES };
       if (!queue.isDirty && !saveTimer) draft = normalizeFrontendSettings(message.state.settings);
       requestDecisionModels();
+      updateLivePhaseUI();
       if (drawer.root.contains(document.activeElement) && document.activeElement?.matches("input,textarea,select,[role=combobox]")) {
-        updateWarnings(); updateDirectorStatus(); updateSaveStatus(); updateTestButton(); updateDecisionModels();
+        updateWarnings(); updateDirectorStatus(); updateHeaderStatus(); updateSaveStatus(); updateTestButton(); updateDecisionModels();
       } else render();
+      return;
+    }
+    if (message.type === "world_state_updated") {
+      const liveChatId = activeChat(ctx).chatId;
+      if (state && (!liveChatId || liveChatId === message.chatId)) {
+        state = {
+          ...state,
+          activeChatId: message.chatId,
+          worldState: message.worldState,
+          worldCheckpointCount: message.checkpointCount,
+        };
+        if (!drawer.root.contains(document.activeElement) || !document.activeElement?.matches("input,textarea,select,[role=combobox]")) {
+          render();
+        } else {
+          updateHeaderStatus();
+        }
+      }
+      return;
+    }
+    if (message.type === "chat_notes_updated") {
+      const liveChatId = activeChat(ctx).chatId;
+      if (state && (!liveChatId || liveChatId === message.chatId)) {
+        state = { ...state, activeChatId: message.chatId, chatNotes: message.chatNotes };
+        if (!chatNotesSaveTimer) {
+          chatNotesDraft = { ...message.chatNotes };
+          if (!drawer.root.contains(document.activeElement) || !document.activeElement?.matches("input,textarea,select,[role=combobox]")) {
+            render();
+          }
+        }
+      }
+      return;
+    }
+    if (message.type === "turn_phase") {
+      livePhase = message.phase;
+      if (state) state = { ...state, livePhase: message.phase };
+      updateLivePhaseUI();
       return;
     }
     if (message.type === "run_logged") {
@@ -2008,11 +3327,84 @@ export function setup(ctx: SpindleFrontendContext) {
     }
   }));
 
-  cleanups.push(ctx.events.on("CHAT_CHANGED", () => send({ type: "refresh_state" })));
+  cleanups.push(ctx.events.on("CHAT_CHANGED", (payload: unknown) => {
+    const id = (payload as { chat?: { id?: unknown }; chatId?: unknown } | null)?.chat?.id
+      ?? (payload as { chatId?: unknown } | null)?.chatId;
+    const chatId = typeof id === "string" && id.trim() ? id.trim() : activeChat(ctx).chatId;
+    send({ type: "refresh_state", chatId });
+  }));
+  cleanups.push(ctx.events.on("CHAT_SWITCHED", (payload: unknown) => {
+    pendingWorldReset = false;
+    editingActorId = null;
+    worldSectionOpen.clear();
+    if (chatNotesSaveTimer) { clearTimeout(chatNotesSaveTimer); chatNotesSaveTimer = null; }
+    const rawId = (payload as { chatId?: unknown } | null)?.chatId;
+    const chatId = rawId === null ? null : (typeof rawId === "string" && rawId.trim() ? rawId.trim() : activeChat(ctx).chatId);
+    send({ type: "refresh_state", chatId });
+  }));
+  cleanups.push(ctx.events.on("USER_LOGGED_OUT", () => {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    if (chatNotesSaveTimer) { clearTimeout(chatNotesSaveTimer); chatNotesSaveTimer = null; }
+    if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
+    queue.reset();
+    saveState = "saved";
+    notice = null;
+    state = null;
+    draft = normalizeFrontendSettings(DEFAULT_SETTINGS);
+    chatNotesDraft = { ...DEFAULT_CHAT_NOTES };
+    testPending = false;
+    jevTestPending = false;
+    decisionModels = [];
+    decisionModelError = null;
+    decisionModelsPending = false;
+    decisionCatalogSignature = null;
+    pendingDecisionCatalogRequestId = null;
+    llmOrgSnapshot = null;
+    decisionOrgSnapshot = null;
+    pendingWorldReset = false;
+    editingActorId = null;
+    worldSectionOpen.clear();
+    livePhase = null;
+    if (livePhasePillEl) { try { livePhasePillEl.remove(); } catch { /* noop */ } livePhasePillEl = null; }
+    drawer.setBadge(null);
+    render();
+  }));
+
+  const connectionOrg = ctx.connections?.organization;
+  if ((ctx.host?.capabilities?.["connection-organization-v1"] ?? 0) >= 1 && typeof connectionOrg?.watch === "function") {
+    const applyOrgSnapshot = (kind: "llm" | "decision", snapshot: SpindleConnectionOrganizationSnapshot) => {
+      if (kind === "llm") {
+        if (llmOrgSnapshot?.revision === snapshot.revision) return;
+        llmOrgSnapshot = snapshot;
+      } else {
+        if (decisionOrgSnapshot?.revision === snapshot.revision) return;
+        decisionOrgSnapshot = snapshot;
+      }
+      if (state && (!drawer.root.contains(document.activeElement) || !document.activeElement?.matches("input,textarea,select,[role=combobox]"))) {
+        render();
+      }
+    };
+    try {
+      cleanups.push(connectionOrg.watch(
+        { kind: "llm" },
+        (snapshot) => applyOrgSnapshot("llm", snapshot),
+        () => {},
+      ));
+      cleanups.push(connectionOrg.watch(
+        { kind: "decision" },
+        (snapshot) => applyOrgSnapshot("decision", snapshot),
+        () => {},
+      ));
+    } catch {
+      // Older or restricted hosts fall back to flat provider grouping.
+    }
+  }
   send({ type: "ready" }); render();
   return () => {
     if (saveTimer) clearTimeout(saveTimer);
+    if (chatNotesSaveTimer) clearTimeout(chatNotesSaveTimer);
     if (noticeTimer) clearTimeout(noticeTimer);
+    if (livePhasePillEl) { try { livePhasePillEl.remove(); } catch { /* noop */ } livePhasePillEl = null; }
     destroyHandles();
     for (const cleanup of cleanups.reverse()) try { cleanup(); } catch { /* Extension teardown is best effort. */ }
   };

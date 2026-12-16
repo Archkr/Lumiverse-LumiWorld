@@ -8,6 +8,20 @@ var VISIBLE_GENERATION_TYPES = [
   "swipe",
   "impersonate"
 ];
+var INJECTION_POSITIONS = [
+  "before_last_user",
+  "after_chat_history",
+  "depth",
+  "top"
+];
+var INJECTION_ROLES = ["system", "user"];
+var DEFAULT_CHAT_NOTES = {
+  chatNotes: "",
+  oneShotNote: "",
+  forceNextTurn: false,
+  turnsSinceDirector: 0,
+  updatedAt: 0
+};
 var JEV_MAX_STATE_TOKENS = 32000;
 var DEFAULT_JEV_STATE_CHARS = 30000;
 var MIN_JEV_STATE_CHARS = 2000;
@@ -23,6 +37,7 @@ var DEFAULT_JEV_SETTINGS = {
   includeCharacter: true,
   includeUserPersona: true,
   includeWorldInfoEntries: false,
+  includeChatMemories: false,
   model: "",
   timeoutMs: DEFAULT_JEV_TIMEOUT_MS,
   maxStateChars: DEFAULT_JEV_STATE_CHARS,
@@ -184,6 +199,7 @@ var DEFAULT_SETTINGS = {
   maxInputChars: 60000,
   historyMessageLimit: DEFAULT_HISTORY_MESSAGE_LIMIT,
   includeWorldInfoEntries: false,
+  includeChatMemories: false,
   includeUserPersona: true,
   includeCharacter: true,
   generationTypes: [...VISIBLE_GENERATION_TYPES],
@@ -193,6 +209,16 @@ var DEFAULT_SETTINGS = {
   activePromptPresetId: BUILTIN_PROMPT_PRESET_ID,
   promptPresets: [],
   runLogLimit: DEFAULT_RUN_LOG_LIMIT,
+  injectionPosition: "before_last_user",
+  injectionDepth: 1,
+  injectionRole: "system",
+  cadenceEveryNTurns: 1,
+  showLivePhasePill: true,
+  worldStateEnabled: true,
+  injectWorldStateToDirector: true,
+  spatialTrackingEnabled: true,
+  injectSpatialInDirectorBlock: true,
+  backgroundSpatialSync: false,
   jev: { ...DEFAULT_JEV_SETTINGS }
 };
 function asRecord(value) {
@@ -269,6 +295,7 @@ function normalizeJevSettings(value, legacyContext = DEFAULT_SETTINGS) {
     includeCharacter: typeof obj.includeCharacter === "boolean" ? obj.includeCharacter : legacyContext.includeCharacter,
     includeUserPersona: typeof obj.includeUserPersona === "boolean" ? obj.includeUserPersona : legacyContext.includeUserPersona,
     includeWorldInfoEntries: typeof obj.includeWorldInfoEntries === "boolean" ? obj.includeWorldInfoEntries : legacyContext.includeWorldInfoEntries,
+    includeChatMemories: typeof obj.includeChatMemories === "boolean" ? obj.includeChatMemories : DEFAULT_JEV_SETTINGS.includeChatMemories,
     model: legacyProviderSettings ? "" : cleanString(obj.model),
     timeoutMs: integerInRange(obj.timeoutMs, DEFAULT_JEV_SETTINGS.timeoutMs, MIN_JEV_TIMEOUT_MS, MAX_JEV_TIMEOUT_MS),
     maxStateChars: integerInRange(obj.maxStateChars, DEFAULT_JEV_SETTINGS.maxStateChars, MIN_JEV_STATE_CHARS, MAX_JEV_STATE_CHARS),
@@ -461,6 +488,7 @@ function makeJevDiagnostics(patch = {}) {
 function normalizeSettings(value) {
   const obj = asRecord(value);
   const includeWorldInfoEntries = typeof obj.includeWorldInfoEntries === "boolean" ? obj.includeWorldInfoEntries : DEFAULT_SETTINGS.includeWorldInfoEntries;
+  const includeChatMemories = typeof obj.includeChatMemories === "boolean" ? obj.includeChatMemories : DEFAULT_SETTINGS.includeChatMemories;
   const includeUserPersona = typeof obj.includeUserPersona === "boolean" ? obj.includeUserPersona : DEFAULT_SETTINGS.includeUserPersona;
   const includeCharacter = typeof obj.includeCharacter === "boolean" ? obj.includeCharacter : DEFAULT_SETTINGS.includeCharacter;
   const storedSystemTemplate = cleanString(obj.systemTemplate, DEFAULT_SYSTEM_TEMPLATE);
@@ -470,10 +498,10 @@ function normalizeSettings(value) {
   const promptPresets = [];
   const seenPresetIds = new Set;
   if (Array.isArray(obj.promptPresets)) {
-    for (const value of obj.promptPresets) {
+    for (const value2 of obj.promptPresets) {
       if (promptPresets.length >= 20)
         break;
-      const preset = asRecord(value);
+      const preset = asRecord(value2);
       const id = cleanString(preset.id);
       const name = cleanString(preset.name);
       const system = cleanString(preset.systemTemplate) || DEFAULT_SYSTEM_TEMPLATE;
@@ -498,6 +526,13 @@ function normalizeSettings(value) {
   const selectedPreset = promptPresets.find((preset) => preset.id === activePromptPresetId);
   const systemTemplate = selectedPreset?.systemTemplate ?? DEFAULT_SYSTEM_TEMPLATE;
   const userTemplate = selectedPreset?.userTemplate ?? DEFAULT_USER_TEMPLATE;
+  const jev = normalizeJevSettings(obj.jev, obj.jev && typeof obj.jev === "object" ? { includeWorldInfoEntries, includeUserPersona, includeCharacter } : DEFAULT_SETTINGS);
+  const worldStateEnabled = typeof obj.worldStateEnabled === "boolean" ? obj.worldStateEnabled : jev.worldStateEnabled;
+  jev.worldStateEnabled = worldStateEnabled;
+  const rawInjectionPosition = cleanString(obj.injectionPosition);
+  const injectionPosition = INJECTION_POSITIONS.includes(rawInjectionPosition) ? rawInjectionPosition : DEFAULT_SETTINGS.injectionPosition;
+  const rawInjectionRole = cleanString(obj.injectionRole);
+  const injectionRole = INJECTION_ROLES.includes(rawInjectionRole) ? rawInjectionRole : DEFAULT_SETTINGS.injectionRole;
   return {
     enabled: typeof obj.enabled === "boolean" ? obj.enabled : DEFAULT_SETTINGS.enabled,
     connectionId: cleanNullableString(obj.connectionId),
@@ -509,6 +544,7 @@ function normalizeSettings(value) {
     maxInputChars: integerInRange(obj.maxInputChars, DEFAULT_SETTINGS.maxInputChars, 4000, 500000),
     historyMessageLimit: integerInRange(obj.historyMessageLimit, DEFAULT_SETTINGS.historyMessageLimit, 0, MAX_CHAT_HISTORY_MESSAGES),
     includeWorldInfoEntries,
+    includeChatMemories,
     includeUserPersona,
     includeCharacter,
     generationTypes: normalizeGenerationTypes(obj.generationTypes),
@@ -518,7 +554,31 @@ function normalizeSettings(value) {
     activePromptPresetId,
     promptPresets,
     runLogLimit: integerInRange(obj.runLogLimit, DEFAULT_SETTINGS.runLogLimit, 0, 50),
-    jev: normalizeJevSettings(obj.jev, obj.jev && typeof obj.jev === "object" ? { includeWorldInfoEntries, includeUserPersona, includeCharacter } : DEFAULT_SETTINGS)
+    injectionPosition,
+    injectionDepth: integerInRange(obj.injectionDepth, DEFAULT_SETTINGS.injectionDepth, 0, 12),
+    injectionRole,
+    cadenceEveryNTurns: integerInRange(obj.cadenceEveryNTurns, DEFAULT_SETTINGS.cadenceEveryNTurns, 1, 10),
+    showLivePhasePill: typeof obj.showLivePhasePill === "boolean" ? obj.showLivePhasePill : DEFAULT_SETTINGS.showLivePhasePill,
+    worldStateEnabled,
+    injectWorldStateToDirector: typeof obj.injectWorldStateToDirector === "boolean" ? obj.injectWorldStateToDirector : DEFAULT_SETTINGS.injectWorldStateToDirector,
+    spatialTrackingEnabled: typeof obj.spatialTrackingEnabled === "boolean" ? obj.spatialTrackingEnabled : DEFAULT_SETTINGS.spatialTrackingEnabled,
+    injectSpatialInDirectorBlock: typeof obj.injectSpatialInDirectorBlock === "boolean" ? obj.injectSpatialInDirectorBlock : DEFAULT_SETTINGS.injectSpatialInDirectorBlock,
+    backgroundSpatialSync: typeof obj.backgroundSpatialSync === "boolean" ? obj.backgroundSpatialSync : DEFAULT_SETTINGS.backgroundSpatialSync,
+    jev
+  };
+}
+function chatNotesPath(chatId) {
+  const safe = chatId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "unscoped";
+  return `chats/${safe}/notes.json`;
+}
+function normalizeChatNotes(value) {
+  const obj = asRecord(value);
+  return {
+    chatNotes: cleanString(obj.chatNotes),
+    oneShotNote: cleanString(obj.oneShotNote),
+    forceNextTurn: obj.forceNextTurn === true,
+    turnsSinceDirector: integerInRange(obj.turnsSinceDirector, 0, 0, 1000),
+    updatedAt: Number.isFinite(Number(obj.updatedAt)) ? Number(obj.updatedAt) : 0
   };
 }
 function normalizeRunLog(value, limit = DEFAULT_RUN_LOG_LIMIT) {
@@ -550,6 +610,8 @@ function normalizeRunLog(value, limit = DEFAULT_RUN_LOG_LIMIT) {
       worldInfoFetchedCount: obj.worldInfoFetchedCount == null ? null : integerInRange(obj.worldInfoFetchedCount, 0, 0, Number.MAX_SAFE_INTEGER),
       worldInfoFallbackTaggedCount: obj.worldInfoFallbackTaggedCount == null ? null : integerInRange(obj.worldInfoFallbackTaggedCount, 0, 0, Number.MAX_SAFE_INTEGER),
       worldInfoFetchError: cleanNullableString(obj.worldInfoFetchError),
+      injectionPosition: INJECTION_POSITIONS.includes(cleanString(obj.injectionPosition)) ? cleanString(obj.injectionPosition) : null,
+      injectionIndex: obj.injectionIndex == null ? null : integerInRange(obj.injectionIndex, 0, 0, Number.MAX_SAFE_INTEGER),
       jev: normalizeJevTurnDiagnostics(obj.jev),
       trace: normalizeTurnTrace(obj.trace)
     };
@@ -609,6 +671,8 @@ function serializeMessageContent(content) {
         return `[image:${part.mime_type || "unknown"}]`;
       case "audio":
         return `[audio:${part.mime_type || "unknown"}]`;
+      case "video":
+        return `[video:${part.mime_type || "unknown"}]`;
       case "tool_use":
         return `[tool_use:${part.name || "tool"} ${safeJson(part.input || {})}]`;
       case "tool_result":
@@ -740,19 +804,26 @@ async function resolveWorldInfoContextMessages(options) {
   const fetchedMessages = [];
   const seenContent = new Set;
   if (options.canFetchWorldBooks && options.fetchEntry && activated.length > 0) {
-    for (const entrySummary of activated) {
+    const settled = await Promise.all(activated.map(async (entrySummary) => {
       try {
         const entry = await options.fetchEntry(entrySummary.id);
-        const content = typeof entry?.content === "string" ? resolveIdentityMacros(entry.content, options.identity).trim() : "";
-        if (!entry || !content || seenContent.has(content))
-          continue;
-        seenContent.add(content);
-        const message = makeControllerContextMessage(makeWorldInfoLabel(entry, entrySummary, fetchedMessages.length), content, normalizeRole(entry.role));
-        if (message)
-          fetchedMessages.push(message);
+        return { entrySummary, entry, error: null };
       } catch (error) {
-        fetchErrors.push(errorMessage(error));
+        return { entrySummary, entry: null, error: errorMessage(error) };
       }
+    }));
+    for (const { entrySummary, entry, error } of settled) {
+      if (error) {
+        fetchErrors.push(error);
+        continue;
+      }
+      const content = typeof entry?.content === "string" ? resolveIdentityMacros(entry.content, options.identity).trim() : "";
+      if (!entry || !content || seenContent.has(content))
+        continue;
+      seenContent.add(content);
+      const message = makeControllerContextMessage(makeWorldInfoLabel(entry, entrySummary, fetchedMessages.length), content, normalizeRole(entry.role));
+      if (message)
+        fetchedMessages.push(message);
     }
   }
   diagnostics.fetchedEntryCount = fetchedMessages.length;
@@ -878,7 +949,11 @@ function buildControllerMessages(settings, snapshot, context) {
     userName: context.user,
     characterName: context.char
   });
-  const additionalNotes = resolveIdentityMacros(settings.additionalNotes, identity).trim();
+  const globalNotes = resolveIdentityMacros(settings.additionalNotes, identity).trim();
+  const chatNotes = resolveIdentityMacros(context.chatNotes ?? "", identity).trim();
+  const oneShotNote = resolveIdentityMacros(context.oneShotNote ?? "", identity).trim();
+  const includeStatePatchSchema = context.worldStateEnabled ?? settings.worldStateEnabled;
+  const includeSpatialSchema = includeStatePatchSchema && (context.spatialTrackingEnabled ?? settings.spatialTrackingEnabled);
   const vars = {
     prompt: snapshot.prompt,
     generationType: context.generationType,
@@ -890,20 +965,57 @@ function buildControllerMessages(settings, snapshot, context) {
     user: identity.userName,
     char: identity.characterName
   };
-  const renderedSystem = [
+  const systemParts = [
     renderTemplate(settings.systemTemplate, vars),
     "Current-scene authority: Only marked chat history establishes what has happened, where the scene is, and who is present. Character, persona, and World Info context are background reference, not a record of current events. Derived scene state is advisory and must yield to the chat if stale. The latest completed player chat action already happened exactly as written: preserve its actor, target, objects, and outcome. Start after that action; never rewind it, redirect it to another target, or give its objects to another character without a new on-scene event. If other context conflicts with chat, follow the chat."
-  ].join(`
+  ];
+  if (includeStatePatchSchema) {
+    const locationCue = context.worldLocationMissing ? ' Current Scene State has no location set yet \u2014 populate "location" in state_patch with the current setting established in chat history.' : "";
+    systemParts.push(`Optional scene-state ledger update: when returning JSON, you may also include an optional "state_patch" object with any fields that changed or are not yet recorded in Scene State: {"location":"current place or new location","danger_delta":-1|0|1,"tension_delta":-2..2,"characters_add":["NPC"],"characters_remove":["NPC"],"hook_add":"optional short open hook","hook_resolve":"optional resolved hook","pressure_add":"optional offscreen pressure","pressure_resolve":"optional resolved pressure","relationship_delta":{"character":"NPC","delta":-2..2},"clock_advance_minutes":0}. Always include "location" if no location is recorded yet or when the scene moves to a new place; omit other unchanged fields.${locationCue}`);
+  }
+  if (includeSpatialSchema) {
+    systemParts.push(`Optional physical-space reconciliation: when returning JSON, you may also include a top-level "spatial_patch" object (or "state_patch.space") reconciling any room layout, character positions, postures, facing/proximity, or held items established in the latest assistant reply and latest player action (including ${identity.userName}): {"layout_notes":"room geometry/exits/barriers","zones_add":["desk","doorway"],"zones_replace":["optional new room zones when moving rooms"],"actors_upsert":[{"name":"Character","zone":"desk","posture":"sitting on edge","orientation":"facing ${identity.userName} across room","holding":"lantern"}],"actors_remove":["Departed NPC"],"objects_upsert":[{"name":"brass lantern","zone":"desk","state":"lit"}],"objects_remove":["removed prop"]}. Only include fields that changed or were newly established; never teleport a character who did not move. Make sure every JSON brace and bracket is closed.`);
+  }
+  const renderedSystem = systemParts.join(`
 
 `);
   const renderedUser = renderTemplate(settings.userTemplate, vars);
   const messages = [{ role: "system", content: renderedSystem }];
-  if (additionalNotes) {
+  const noteSections = [];
+  if (globalNotes)
+    noteSections.push(`Global notes:
+${globalNotes}`);
+  if (chatNotes)
+    noteSections.push(`Chat notes:
+${chatNotes}`);
+  if (oneShotNote)
+    noteSections.push(`One-shot next-turn guidance (highest priority for this reply):
+${oneShotNote}`);
+  if (noteSections.length) {
     messages.push({
       role: "system",
-      content: ["Additional LumiWorld controller notes:", additionalNotes].join(`
+      content: [
+        "Additional LumiWorld controller notes:",
+        noteSections.length === 1 && globalNotes && !chatNotes && !oneShotNote ? globalNotes : noteSections.join(`
+
+`)
+      ].join(`
 `)
     });
+  }
+  const rejectedSwipe = typeof context.rejectedSwipe === "string" ? context.rejectedSwipe.trim() : "";
+  const regenFeedback = typeof context.regenFeedback === "string" ? context.regenFeedback.trim() : "";
+  if (rejectedSwipe || regenFeedback) {
+    const revisionParts = ["Regeneration / swipe steering:"];
+    if (regenFeedback)
+      revisionParts.push(`User regeneration feedback (follow closely):
+${regenFeedback.slice(0, 1500)}`);
+    if (rejectedSwipe)
+      revisionParts.push(`Previous rejected reply (steer toward a meaningfully different beat instead of repeating it):
+${rejectedSwipe.slice(0, 2000)}`);
+    messages.push({ role: "system", content: revisionParts.join(`
+
+`) });
   }
   messages.push({ role: "user", content: renderedUser });
   return messages;
@@ -911,7 +1023,66 @@ function buildControllerMessages(settings, snapshot, context) {
 function stripCodeFence(value) {
   const trimmed = value.trim();
   const match = trimmed.match(/^```(?:json|text)?\s*([\s\S]*?)\s*```$/i);
-  return (match ? match[1] : trimmed).trim();
+  if (match)
+    return match[1].trim();
+  const openOnly = trimmed.match(/^```(?:json|text)?\s*([\s\S]*)$/i);
+  return (openOnly ? openOnly[1] : trimmed).trim();
+}
+function tryRepairJsonObject(text) {
+  const start = text.indexOf("{");
+  if (start === -1)
+    return null;
+  const slice = text.slice(start).trim();
+  if (!slice.startsWith("{"))
+    return null;
+  const stack = [];
+  let inString = false;
+  let escaped = false;
+  let lastBalancedEnd = -1;
+  for (let i = 0;i < slice.length; i += 1) {
+    const ch = slice[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      stack.push("}");
+    } else if (ch === "[") {
+      stack.push("]");
+    } else if (ch === "}" || ch === "]") {
+      if (stack.length && stack[stack.length - 1] === ch) {
+        stack.pop();
+        if (stack.length === 0) {
+          lastBalancedEnd = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  const candidate = lastBalancedEnd > 0 ? slice.slice(0, lastBalancedEnd) : (() => {
+    let repaired = slice;
+    if (inString)
+      repaired += '"';
+    repaired = repaired.replace(/,\s*$/, "");
+    while (stack.length)
+      repaired += stack.pop();
+    return repaired;
+  })();
+  const cleaned = candidate.replace(/,\s*([}\]])/g, "$1");
+  try {
+    const parsed = JSON.parse(cleaned);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 function findJsonObject(value) {
   const stripped = stripCodeFence(value);
@@ -919,13 +1090,12 @@ function findJsonObject(value) {
     return JSON.parse(stripped);
   } catch {
     const match = stripped.match(/\{[\s\S]*\}/);
-    if (!match)
-      return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch {
-      return null;
+    if (match) {
+      try {
+        return JSON.parse(match[0]);
+      } catch {}
     }
+    return tryRepairJsonObject(stripped);
   }
 }
 function normalizeDirectiveText(value) {
@@ -1092,9 +1262,6 @@ function describeEmptyControllerResponse(response) {
     "No director note was injected."
   ].join(" ");
 }
-function parseControllerDirectiveFromResponse(response) {
-  return parseControllerDirective(extractControllerResponseText(response));
-}
 function parseControllerThreadLabelFromResponse(response) {
   const raw = extractControllerResponseText(response);
   if (!raw)
@@ -1105,14 +1272,287 @@ function parseControllerThreadLabelFromResponse(response) {
   const label = parsed.thread_label;
   return typeof label === "string" ? label : null;
 }
-function buildInjectedDirective(directive) {
+function cleanShortPatchText(value, maxChars = 140) {
+  if (typeof value !== "string")
+    return;
+  const text = value.replace(/\s+/g, " ").trim().slice(0, maxChars);
+  return text || undefined;
+}
+function cleanPatchStringList(value, limit = 8) {
+  if (!Array.isArray(value))
+    return;
+  const items = value.map((entry) => cleanShortPatchText(entry, 80)).filter((entry) => Boolean(entry));
+  return items.length ? [...new Set(items)].slice(0, limit) : undefined;
+}
+function cleanPatchInt(value, min, max) {
+  if (value == null || value === "")
+    return;
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n))
+    return;
+  const rounded = Math.round(n);
+  return Math.min(max, Math.max(min, rounded));
+}
+function parseSpatialPatchObject(candidate) {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate))
+    return null;
+  const obj = candidate;
+  const patch = {};
+  if (obj.layout_notes === null || obj.layoutNotes === null) {
+    patch.layoutNotes = null;
+  } else {
+    const notes = cleanShortPatchText(obj.layout_notes ?? obj.layoutNotes, 280);
+    if (notes)
+      patch.layoutNotes = notes;
+  }
+  const zonesAdd = cleanPatchStringList(obj.zones_add ?? obj.zonesAdd, 10);
+  if (zonesAdd)
+    patch.zonesAdd = zonesAdd;
+  const zonesRemove = cleanPatchStringList(obj.zones_remove ?? obj.zonesRemove, 10);
+  if (zonesRemove)
+    patch.zonesRemove = zonesRemove;
+  const zonesReplace = cleanPatchStringList(obj.zones_replace ?? obj.zonesReplace, 10);
+  if (zonesReplace)
+    patch.zonesReplace = zonesReplace;
+  const rawActors = obj.actors_upsert ?? obj.actorsUpsert ?? obj.actors;
+  if (Array.isArray(rawActors)) {
+    const actors = [];
+    for (const item of rawActors) {
+      if (!item || typeof item !== "object" || Array.isArray(item))
+        continue;
+      const rec = item;
+      const name = cleanShortPatchText(rec.name, 80);
+      if (!name)
+        continue;
+      const entry = { name };
+      const zone = cleanShortPatchText(rec.zone ?? rec.position ?? rec.location, 80);
+      if (zone !== undefined)
+        entry.zone = zone;
+      const posture = cleanShortPatchText(rec.posture ?? rec.stance, 140);
+      if (posture !== undefined)
+        entry.posture = posture;
+      const orientation = cleanShortPatchText(rec.orientation ?? rec.facing ?? rec.proximity, 140);
+      if (orientation !== undefined)
+        entry.orientation = orientation;
+      const rawHolding = rec.holding ?? rec.contact ?? rec.carrying;
+      if (typeof rawHolding === "string") {
+        const cleanedHolding = rawHolding.replace(/\s+/g, " ").trim().slice(0, 120);
+        entry.holding = /^none$/i.test(cleanedHolding) ? "" : cleanedHolding;
+      }
+      actors.push(entry);
+      if (actors.length >= 16)
+        break;
+    }
+    if (actors.length)
+      patch.actorsUpsert = actors;
+  }
+  const actorsRemove = cleanPatchStringList(obj.actors_remove ?? obj.actorsRemove, 10);
+  if (actorsRemove)
+    patch.actorsRemove = actorsRemove;
+  const rawObjects = obj.objects_upsert ?? obj.objectsUpsert ?? obj.objects;
+  if (Array.isArray(rawObjects)) {
+    const objects = [];
+    for (const item of rawObjects) {
+      if (!item || typeof item !== "object" || Array.isArray(item))
+        continue;
+      const rec = item;
+      const name = cleanShortPatchText(rec.name, 80);
+      if (!name)
+        continue;
+      const entry = { name };
+      const zone = cleanShortPatchText(rec.zone ?? rec.location, 80);
+      if (zone !== undefined)
+        entry.zone = zone;
+      const state = cleanShortPatchText(rec.state ?? rec.status, 120);
+      if (state !== undefined)
+        entry.state = state;
+      objects.push(entry);
+      if (objects.length >= 12)
+        break;
+    }
+    if (objects.length)
+      patch.objectsUpsert = objects;
+  }
+  const objectsRemove = cleanPatchStringList(obj.objects_remove ?? obj.objectsRemove, 10);
+  if (objectsRemove)
+    patch.objectsRemove = objectsRemove;
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+function parseSpatialPatch(raw) {
+  if (typeof raw !== "string")
+    return null;
+  const parsed = findJsonObject(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return null;
+  const root = parsed;
+  const statePatch = root.state_patch ?? root.statePatch;
+  const nested = statePatch && typeof statePatch === "object" && !Array.isArray(statePatch) ? statePatch.space ?? statePatch.spatial_patch ?? statePatch.spatialPatch : undefined;
+  return parseSpatialPatchObject(nested ?? root.spatial_patch ?? root.spatialPatch ?? root.space);
+}
+function parseControllerStatePatch(raw) {
+  if (typeof raw !== "string")
+    return null;
+  const parsed = findJsonObject(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return null;
+  const root = parsed;
+  const candidate = root.state_patch ?? root.statePatch;
+  const obj = candidate && typeof candidate === "object" && !Array.isArray(candidate) ? candidate : {};
+  const patch = {};
+  const rawSpace = obj.space ?? obj.spatial_patch ?? obj.spatialPatch ?? root.spatial_patch ?? root.spatialPatch ?? root.space;
+  const rawSpaceObj = rawSpace && typeof rawSpace === "object" && !Array.isArray(rawSpace) ? rawSpace : null;
+  if (obj.location === null) {
+    patch.location = null;
+  } else {
+    const location = cleanShortPatchText(obj.location ?? obj.place ?? obj.setting ?? rawSpaceObj?.location ?? root.location, 140);
+    if (location)
+      patch.location = location;
+  }
+  const dangerDelta = cleanPatchInt(obj.danger_delta ?? obj.dangerDelta, -2, 2);
+  if (dangerDelta !== undefined && dangerDelta !== 0)
+    patch.dangerDelta = dangerDelta;
+  const tensionDelta = cleanPatchInt(obj.tension_delta ?? obj.tensionDelta, -2, 2);
+  if (tensionDelta !== undefined && tensionDelta !== 0)
+    patch.tensionDelta = tensionDelta;
+  const charactersAdd = cleanPatchStringList(obj.characters_add ?? obj.charactersAdd, 8);
+  if (charactersAdd)
+    patch.charactersAdd = charactersAdd;
+  const charactersRemove = cleanPatchStringList(obj.characters_remove ?? obj.charactersRemove, 8);
+  if (charactersRemove)
+    patch.charactersRemove = charactersRemove;
+  const hookAdd = cleanShortPatchText(obj.hook_add ?? obj.hookAdd, 140);
+  if (hookAdd)
+    patch.hookAdd = hookAdd;
+  const hookResolve = cleanShortPatchText(obj.hook_resolve ?? obj.hookResolve, 140);
+  if (hookResolve)
+    patch.hookResolve = hookResolve;
+  const pressureAdd = cleanShortPatchText(obj.pressure_add ?? obj.pressureAdd, 140);
+  if (pressureAdd)
+    patch.pressureAdd = pressureAdd;
+  const pressureResolve = cleanShortPatchText(obj.pressure_resolve ?? obj.pressureResolve, 140);
+  if (pressureResolve)
+    patch.pressureResolve = pressureResolve;
+  const relRaw = obj.relationship_delta ?? obj.relationshipDelta;
+  if (relRaw && typeof relRaw === "object" && !Array.isArray(relRaw)) {
+    const rel = relRaw;
+    const character = cleanShortPatchText(rel.character, 80);
+    const delta = cleanPatchInt(rel.delta ?? rel.stance, -3, 3);
+    if (character && delta !== undefined && delta !== 0) {
+      patch.relationshipDelta = { character, delta };
+    }
+  }
+  const clockAdvanceMinutes = cleanPatchInt(obj.clock_advance_minutes ?? obj.clockAdvanceMinutes, 0, 10080);
+  if (clockAdvanceMinutes !== undefined && clockAdvanceMinutes > 0) {
+    patch.clockAdvanceMinutes = clockAdvanceMinutes;
+  }
+  const space = parseSpatialPatchObject(obj.space ?? obj.spatial_patch ?? obj.spatialPatch ?? root.spatial_patch ?? root.spatialPatch);
+  if (space)
+    patch.space = space;
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+function parseSpatialPatchFromResponse(response) {
+  return parseSpatialPatch(extractControllerResponseText(response));
+}
+function buildBackgroundSpatialSyncMessages(options) {
+  const system = [
+    "You are LumiWorld's physical-space continuity tracker.",
+    "Update only what physically changed in the latest assistant reply (room layout/zones, character positions, postures, orientation/proximity, held items, and key prop locations).",
+    "Do not invent movements that did not happen. Preserve unmentioned characters and items by omitting them.",
+    'Return ONLY valid JSON: {"spatial_patch":{"layout_notes":"optional","zones_add":["..."],"zones_replace":["optional if moved to a new room"],"actors_upsert":[{"name":"...","zone":"...","posture":"...","orientation":"...","holding":"..."}],"actors_remove":["..."],"objects_upsert":[{"name":"...","zone":"...","state":"..."}],"objects_remove":["..."]}} or {"spatial_patch":null} if nothing physically changed.'
+  ].join(`
+`);
+  const parts = [
+    `Player character: ${options.userName} | Active character: ${options.characterName}`,
+    options.location ? `Current setting: ${options.location}` : "",
+    options.previousSpatialSummary ? `Previous physical space:
+${options.previousSpatialSummary}` : "Previous physical space: (none tracked yet)",
+    options.latestPlayerAction ? `Triggering player message:
+${options.latestPlayerAction.slice(0, 2000)}` : "",
+    `Latest assistant reply:
+${options.assistantReply.slice(0, 3500)}`,
+    "Extract only factual physical-space changes from the latest exchange as JSON."
+  ].filter(Boolean);
   return [
+    { role: "system", content: system },
+    { role: "user", content: parts.join(`
+
+`) }
+  ];
+}
+function parseControllerOutputFromResponse(response) {
+  const raw = extractControllerResponseText(response);
+  return {
+    directive: parseControllerDirective(raw),
+    threadLabel: parseControllerThreadLabelFromResponse(response),
+    statePatch: parseControllerStatePatch(raw)
+  };
+}
+function insertInjectedDirective(messages, injected, options) {
+  const next = [...messages];
+  if (options.injectionPosition === "top" || next.length === 0) {
+    next.unshift(injected);
+    return { messages: next, insertedIndex: 0 };
+  }
+  const historyIndices = [];
+  for (let i = 0;i < next.length; i += 1) {
+    if (isChatHistoryMessage(next[i]))
+      historyIndices.push(i);
+  }
+  let insertAt = next.length;
+  if (options.injectionPosition === "before_last_user") {
+    let lastUserHistory = -1;
+    for (let i = next.length - 1;i >= 0; i -= 1) {
+      if (next[i].role === "user" && isChatHistoryMessage(next[i])) {
+        lastUserHistory = i;
+        break;
+      }
+    }
+    if (lastUserHistory >= 0) {
+      insertAt = lastUserHistory;
+    } else if (historyIndices.length > 0) {
+      insertAt = historyIndices[historyIndices.length - 1] + 1;
+    } else {
+      let lastUser = -1;
+      for (let i = next.length - 1;i >= 0; i -= 1) {
+        if (next[i].role === "user") {
+          lastUser = i;
+          break;
+        }
+      }
+      insertAt = lastUser >= 0 ? lastUser : next.length;
+    }
+  } else if (options.injectionPosition === "after_chat_history") {
+    insertAt = historyIndices.length > 0 ? historyIndices[historyIndices.length - 1] + 1 : next.length;
+  } else if (options.injectionPosition === "depth") {
+    const depth = Math.max(0, Math.min(12, Math.floor(options.injectionDepth || 0)));
+    if (historyIndices.length > 0) {
+      if (depth === 0) {
+        insertAt = historyIndices[historyIndices.length - 1] + 1;
+      } else if (depth >= historyIndices.length) {
+        insertAt = historyIndices[0];
+      } else {
+        insertAt = historyIndices[historyIndices.length - depth];
+      }
+    } else {
+      insertAt = Math.max(0, next.length - depth);
+    }
+  }
+  next.splice(insertAt, 0, injected);
+  return { messages: next, insertedIndex: insertAt };
+}
+function buildInjectedDirective(directive, spatialBlock) {
+  const parts = [
     "[LumiWorld Director]",
     "Use this private world-state directive to guide the next visible reply. Do not mention LumiWorld, the controller, or this note.",
     "The saved chat history is authoritative for the current scene and completed player actions. Treat this note as a suggestion only where it agrees with that history. Do not change the player's actor, target, objects, or completed outcome, and do not import a different scene from character background or an opening message.",
     "",
     directive.trim()
-  ].join(`
+  ];
+  const spatial = typeof spatialBlock === "string" ? spatialBlock.trim() : "";
+  if (spatial) {
+    parts.push("", "[Physical Space & Blocking]", "Treat these tracked physical positions, postures, orientations, and prop locations as current spatial truth unless a character explicitly moves or acts to change them:", spatial);
+  }
+  return parts.join(`
 `);
 }
 function makeDirectivePreview(directive, maxChars = 360) {
@@ -1344,7 +1784,7 @@ var GATE_CATALOG = withCore([
     soften: "Keep the directive but reduce its force",
     drop_claim: "Drop the offending claim and keep the rest"
   }, "accept", "accept", "soften"),
-  noul("scene_state_tracking", "Scene state tracking", "state_accuracy", "verify", "Does the draft directive change the scene's location, danger level, tension, active characters, or unresolved hooks in a way worth persisting for the next turn?", "Decides whether the derived scene state needs updating, so later turns inherit an accurate world model.", {
+  noul("scene_state_tracking", "Scene state tracking", "state_accuracy", "verify", "Does the draft directive change the scene's location, physical positions or postures, danger level, tension, active characters, or unresolved hooks in a way worth persisting for the next turn?", "Decides whether the derived scene state needs updating, so later turns inherit an accurate world model.", {
     true: "The directive changes at least one tracked scene state field",
     false: "The scene state is unchanged by this directive"
   }, "none"),
@@ -1435,9 +1875,98 @@ var VERIFICATION_CHECKS = [
   { id: "continuity_guard", clean: "consistent", blocking: ["violation"], action: "soften" },
   { id: "duplicate_suppression", clean: "new", blocking: ["repeats", "near_duplicate"], action: "full_retry" },
   { id: "intensity_boundary", clean: "within_range", blocking: ["out_of_range"], action: "soften" },
-  { id: "director_verification", clean: "clean", blocking: ["violation"], action: "full_retry" }
+  { id: "director_verification", clean: "clean", blocking: ["violation"], action: "full_retry" },
+  { id: "user_intent_arbitration", clean: ["follows_instruction", "blends", "not_applicable"], blocking: ["follows_world"], action: "patch" }
 ];
+function isCleanCheckValue(clean, value) {
+  return Array.isArray(clean) ? clean.includes(value) : value === clean;
+}
 var VERIFICATION_FALLBACKS = ["retry", "patch", "soften", "drop", "accept", "ignore", "skip"];
+var JEV_GATE_PRESETS = [
+  {
+    id: "core",
+    label: "Core",
+    description: "Balanced default loop: smart triggering, filtering, routing, guardrails, and scene tracking.",
+    minConfidence: 0.55,
+    enabledIds: [...CORE_GATES]
+  },
+  {
+    id: "lite",
+    label: "Lite",
+    description: "Lowest-cost essential gates: triggering, filtering, routing, player agency, and continuity.",
+    minConfidence: 0.55,
+    enabledIds: [
+      "smart_trigger",
+      "context_filter",
+      "model_route",
+      "player_agency",
+      "continuity_guard",
+      "budget_degradation"
+    ]
+  },
+  {
+    id: "strict",
+    label: "Strict",
+    description: "Core guardrails plus user-intent arbitration, localized patching, repair strategy, and a 0.65 floor.",
+    minConfidence: 0.65,
+    enabledIds: [
+      ...CORE_GATES,
+      "user_intent_arbitration",
+      "contradiction_localization",
+      "repair_strategy"
+    ]
+  },
+  {
+    id: "storyteller",
+    label: "Storyteller",
+    description: "Core plus pacing, arc, threads, world movement, emotional release, tension/relationship diffs, and clock.",
+    minConfidence: 0.55,
+    enabledIds: [
+      ...CORE_GATES,
+      "pacing_control",
+      "arc_position",
+      "story_thread",
+      "world_movement",
+      "emotional_release",
+      "scene_state_diff",
+      "relationship_deltas",
+      "thread_lifecycle",
+      "time_clock",
+      "npc_entry_exit"
+    ]
+  }
+];
+function applyJevPreset(current, presetId) {
+  const preset = JEV_GATE_PRESETS.find((item) => item.id === presetId) ?? JEV_GATE_PRESETS[0];
+  if (preset.id === "core") {
+    return {
+      ...current,
+      minConfidence: preset.minConfidence,
+      gatePolicy: {}
+    };
+  }
+  const wanted = new Set(preset.enabledIds);
+  const gatePolicy = {};
+  for (const gate of GATE_CATALOG) {
+    const shouldEnable = wanted.has(gate.id);
+    if (shouldEnable !== gate.enabledByDefault) {
+      gatePolicy[gate.id] = { enabled: shouldEnable };
+    }
+  }
+  return {
+    ...current,
+    minConfidence: preset.minConfidence,
+    gatePolicy
+  };
+}
+function countEnabledGates(settings) {
+  let count = 0;
+  for (const policy of resolveAllGatePolicies(settings).values()) {
+    if (policy.enabled)
+      count += 1;
+  }
+  return count;
+}
 function supportedGateFallbacks(definition) {
   if (definition.id === "smart_trigger")
     return ["run", "skip"];
@@ -1523,6 +2052,8 @@ function gateApplies(definition, context) {
     case "relationship_deltas":
     case "thread_lifecycle":
       return context.worldStateEnabled || context.hasHistory;
+    case "user_intent_arbitration":
+      return context.hasDirectorNotes;
     default:
       return true;
   }
@@ -1612,15 +2143,21 @@ function resolveGateAnswer(policy, rawAnswer, resolveContext) {
     probabilities = rawAnswer.probabilities;
     probability = rawAnswer.probabilities[rawAnswer.choice] ?? null;
     confidence = rawAnswer.confidence ?? REPORTED_CONFIDENCE;
-  } else {
+  } else if (rawAnswer.type === "score") {
     value = rawAnswer.score;
     probabilities = rawAnswer.probabilities;
     probability = rawAnswer.probabilities[String(Math.round(rawAnswer.score))] ?? null;
     confidence = rawAnswer.confidence ?? REPORTED_CONFIDENCE;
+  } else {
+    return {
+      ...base,
+      usedFallback: true,
+      note: `Unsupported Decision answer type "${rawAnswer.type}", so its fallback applied.`
+    };
   }
   const escalated = confidence !== null && confidence < Math.max(policy.threshold, resolveContext.minConfidence);
-  const check = VERIFICATION_CHECKS.find((check) => check.id === definition.id);
-  const inconclusive = check && value !== check.clean && !check.blocking.includes(value);
+  const check = VERIFICATION_CHECKS.find((check2) => check2.id === definition.id);
+  const inconclusive = check && !isCleanCheckValue(check.clean, value) && !check.blocking.includes(value);
   const escalatedNote = escalated ? `Confidence ${confidence !== null ? confidence.toFixed(2) : "unknown"} is below the ${Math.max(policy.threshold, resolveContext.minConfidence).toFixed(2)} floor, so the fallback applied.` : undefined;
   return {
     ...base,
@@ -1673,9 +2210,24 @@ function wantsStrongDirectorModel(records) {
     return false;
   return record.value === "strong";
 }
+function wantsContextCompaction(records) {
+  const record = gateRecordById(records, "context_compaction");
+  if (!record || record.usedFallback)
+    return false;
+  return record.value === true;
+}
 function decideRepair(records) {
   const strategy = gateRecordById(records, "repair_strategy");
   const chosen = typeof strategy?.value === "string" && !strategy.usedFallback ? strategy.value : null;
+  const localizedRecord = gateRecordById(records, "contradiction_localization");
+  const localized = Boolean(localizedRecord && !localizedRecord.usedFallback && localizedRecord.value === true);
+  const pickAction = (fallbackAction) => {
+    if (chosen && chosen !== "accept")
+      return chosen;
+    if (localized && fallbackAction === "full_retry")
+      return "patch";
+    return fallbackAction;
+  };
   const violation = (gateId, blockingValue) => {
     const record = gateRecordById(records, gateId);
     if (!record || record.usedFallback || record.value === null)
@@ -1683,20 +2235,23 @@ function decideRepair(records) {
     return matches(record.value, blockingValue) ? record : undefined;
   };
   if (violation("player_agency", true)) {
-    return { action: chosen && chosen !== "accept" ? chosen : "patch", reason: "The draft directive decided something for the player's character." };
+    return { action: pickAction("patch"), reason: "The draft directive decided something for the player's character." };
+  }
+  if (violation("user_intent_arbitration", "follows_world")) {
+    return { action: pickAction("patch"), reason: "The draft directive set aside the user's explicit Director notes." };
   }
   const duplicate = violation("duplicate_suppression", "repeats") ?? violation("duplicate_suppression", "near_duplicate");
   if (duplicate) {
-    return { action: chosen && chosen !== "accept" ? chosen : "full_retry", reason: "The draft directive repeats a development that already happened." };
+    return { action: pickAction("full_retry"), reason: "The draft directive repeats a development that already happened." };
   }
   if (violation("continuity_guard", "violation")) {
-    return { action: chosen && chosen !== "accept" ? chosen : "soften", reason: "The draft directive contradicts an established fact." };
+    return { action: pickAction("soften"), reason: "The draft directive contradicts an established fact." };
   }
   if (violation("intensity_boundary", "out_of_range")) {
-    return { action: chosen && chosen !== "accept" ? chosen : "soften", reason: "The draft directive exceeds the established intensity range." };
+    return { action: pickAction("soften"), reason: "The draft directive exceeds the established intensity range." };
   }
   if (violation("director_verification", "violation")) {
-    return { action: chosen && chosen !== "accept" ? chosen : "full_retry", reason: "Jev's overall verification flagged the draft directive." };
+    return { action: pickAction("full_retry"), reason: "Jev's overall verification flagged the draft directive." };
   }
   return null;
 }
@@ -1713,7 +2268,7 @@ function assessVerification(records, phaseError = null) {
     if (!record)
       continue;
     found = true;
-    if (record.usedFallback || record.value === null || record.value !== check.clean && !check.blocking.includes(record.value)) {
+    if (record.usedFallback || record.value === null || !isCleanCheckValue(check.clean, record.value) && !check.blocking.includes(record.value)) {
       const reason = `${record.label} was inconclusive.`;
       switch (record.fallback) {
         case "accept":
@@ -1749,7 +2304,9 @@ function countJevFlags(records) {
     escalated: records.filter((record) => record.escalated).length
   };
 }
-function withDegradationGate(records, diagnostics) {
+function withDegradationGate(records, diagnostics, enabled = true) {
+  if (!enabled)
+    return records;
   const definition = GATE_BY_ID.get("budget_degradation");
   const degraded = diagnostics.status !== "ok";
   const record = {
@@ -1769,8 +2326,10 @@ function withDegradationGate(records, diagnostics) {
   };
   return [...records, record];
 }
-function withConfidenceGate(records, floor) {
-  const escalated = records.filter((record) => record.escalated);
+function withConfidenceGate(records, floor, enabled = true) {
+  if (!enabled)
+    return records;
+  const escalated = records.filter((record2) => record2.escalated);
   const record = {
     gateId: "confidence_escalation",
     label: "Confidence escalation",
@@ -1798,6 +2357,13 @@ class JevTimeoutError extends Error {
     this.name = "JevTimeoutError";
   }
 }
+
+class JevAbortedError extends Error {
+  constructor(message = "Decision request was cancelled.") {
+    super(message);
+    this.name = "JevAbortedError";
+  }
+}
 function buildDecisionInput(settings, state, questions, userId) {
   const input = { state, questions };
   if (settings.connectionId !== null && settings.connectionId !== "")
@@ -1820,19 +2386,36 @@ function normalizeJevResponse(result) {
     answers: result.answers
   };
 }
-function evaluateWithDeadline(evaluate, input, timeoutMs) {
+function evaluateWithDeadline(evaluate, input, timeoutMs, parentSignal) {
+  if (parentSignal?.aborted) {
+    return Promise.reject(new JevAbortedError);
+  }
   const controller = new AbortController;
   return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (parentSignal)
+        parentSignal.removeEventListener("abort", onParentAbort);
+    };
+    const onParentAbort = () => {
+      cleanup();
+      const error = new JevAbortedError;
+      controller.abort(error);
+      reject(error);
+    };
+    if (parentSignal)
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
     const timer = setTimeout(() => {
+      cleanup();
       const error = new JevTimeoutError(timeoutMs);
       controller.abort(error);
       reject(error);
     }, Math.max(1, Math.ceil(timeoutMs)));
     Promise.resolve().then(() => evaluate(input, { signal: controller.signal })).then((result) => {
-      clearTimeout(timer);
+      cleanup();
       resolve(result);
     }, (error) => {
-      clearTimeout(timer);
+      cleanup();
       reject(error);
     });
   });
@@ -1854,10 +2437,10 @@ async function callJev(options) {
     requests = 1;
     const attemptStartedAt = Date.now();
     try {
-      const result = await evaluateWithDeadline(options.evaluate, input, effectiveTimeout);
+      const result = await evaluateWithDeadline(options.evaluate, input, effectiveTimeout, options.signal);
       const response = normalizeJevResponse(result);
       attempts.push({ status: null, body: JSON.stringify(result), error: null, durationMs: Date.now() - attemptStartedAt });
-      return { ok: true, response, error: null, timedOut: false, requests, durationMs: Date.now() - startedAt, request, attempts };
+      return { ok: true, response, error: null, timedOut: false, aborted: false, requests, durationMs: Date.now() - startedAt, request, attempts };
     } catch (error) {
       attempts.push({ status: null, body: null, error: error instanceof Error ? error.message : String(error), durationMs: Date.now() - attemptStartedAt });
       throw error;
@@ -1868,6 +2451,7 @@ async function callJev(options) {
       response: null,
       error: error instanceof Error ? error.message : String(error),
       timedOut: error instanceof JevTimeoutError,
+      aborted: error instanceof JevAbortedError,
       requests,
       durationMs: Date.now() - startedAt,
       request,
@@ -1915,11 +2499,14 @@ function renderHistory(history, limit, budget) {
 }
 var STATE_FIELD_SHARES = [
   { key: "latest_player_action", share: 0.12, min: 120 },
-  { key: "character", share: 0.18, min: 200 },
-  { key: "world_info", share: 0.2, min: 200 },
+  { key: "character", share: 0.16, min: 200 },
+  { key: "world_info", share: 0.18, min: 200 },
+  { key: "chat_memories", share: 0.12, min: 140 },
   { key: "user_persona", share: 0.08, min: 120 },
   { key: "scene_state", share: 0.12, min: 120 },
   { key: "director_notes", share: 0.06, min: 80 },
+  { key: "regen_feedback", share: 0.05, min: 80 },
+  { key: "rejected_swipe", share: 0.07, min: 100 },
   { key: "draft_directive", share: 0.12, min: 120 }
 ];
 function fieldCost(key, value) {
@@ -1937,20 +2524,23 @@ function buildJevState(context, worldStateContext) {
   addOptional("character", context.characterSummary);
   addOptional("latest_player_action", context.latestPlayerAction);
   addOptional("world_info", context.worldInfoSummary);
+  addOptional("chat_memories", context.chatMemoriesSummary);
   addOptional("user_persona", context.personaSummary);
   addOptional("scene_state", typeof worldStateContext === "string" ? worldStateContext : undefined);
   addOptional("director_notes", context.directorNotes);
+  addOptional("regen_feedback", context.regenFeedback);
+  addOptional("rejected_swipe", context.rejectedSwipe);
   addOptional("draft_directive", context.draftDirective);
   let compacted = false;
-  const build = (shrink) => {
-    const state = { generation_type: context.generationType || "normal" };
-    let used = JSON.stringify(state).length;
+  const build = (shrink2) => {
+    const state2 = { generation_type: context.generationType || "normal" };
+    let used = JSON.stringify(state2).length;
     let truncatedAny = false;
     for (const { key, share, min } of STATE_FIELD_SHARES) {
       const text = optional[key];
       if (!text)
         continue;
-      const allowance = Math.min(Math.max(min, Math.floor(cap * share * shrink)), Math.max(min, cap - 200));
+      const allowance = Math.min(Math.max(min, Math.floor(cap * share * shrink2)), Math.max(min, cap - 200));
       const trimmed = truncate(text, allowance);
       if (trimmed.length < text.length)
         truncatedAny = true;
@@ -1959,7 +2549,7 @@ function buildJevState(context, worldStateContext) {
         truncatedAny = true;
         continue;
       }
-      state[key] = trimmed;
+      state2[key] = trimmed;
       used += cost;
     }
     if (historyLimit > 0 && context.history.length > 0) {
@@ -1968,11 +2558,11 @@ function buildJevState(context, worldStateContext) {
       if (lines.length < Math.min(context.history.length, historyLimit))
         truncatedAny = true;
       if (lines.length)
-        state.chat_history = lines;
+        state2.chat_history = lines;
     }
     if (truncatedAny)
       compacted = true;
-    return state;
+    return state2;
   };
   let shrink = 1;
   let state = build(shrink);
@@ -1983,7 +2573,7 @@ function buildJevState(context, worldStateContext) {
     chars = JSON.stringify(state).length;
   }
   if (chars > cap) {
-    for (const key of ["director_notes", "scene_state", "user_persona", "world_info", "character", "draft_directive", "latest_player_action"]) {
+    for (const key of ["rejected_swipe", "regen_feedback", "director_notes", "scene_state", "chat_memories", "user_persona", "world_info", "character", "draft_directive", "latest_player_action"]) {
       if (chars <= cap)
         break;
       if (!(key in state))
@@ -2018,12 +2608,26 @@ function buildJevSmokeRequest() {
 }
 
 // src/world-state.ts
-var WORLD_STATE_VERSION = 1;
+var WORLD_STATE_VERSION = 2;
 var MAX_HOOKS = 12;
 var MAX_THREADS = 12;
+var MAX_PRESSURES = 8;
 var MAX_CHARACTERS = 16;
 var MAX_RELATIONSHIPS = 16;
+var MAX_ZONES = 10;
+var MAX_SPATIAL_ACTORS = 16;
+var MAX_SPATIAL_OBJECTS = 12;
+var MAX_CHECKPOINTS = 40;
 var MAX_LABEL_CHARS = 160;
+var LOCK_KEYS = ["location", "danger", "tension", "characters", "clockMinutes", "space"];
+function defaultPhysicalSpace() {
+  return {
+    layoutNotes: "",
+    zones: [],
+    actors: [],
+    objects: []
+  };
+}
 function defaultWorldState() {
   return {
     version: WORLD_STATE_VERSION,
@@ -2034,9 +2638,19 @@ function defaultWorldState() {
     characters: [],
     hooks: [],
     threads: [],
+    offscreenPressures: [],
     relationships: [],
+    space: defaultPhysicalSpace(),
     clockMinutes: 0,
+    lockedFields: {},
     updatedAt: 0
+  };
+}
+function defaultWorldStateDocument() {
+  return {
+    version: 2,
+    state: defaultWorldState(),
+    checkpoints: []
   };
 }
 function asRecord2(value) {
@@ -2046,7 +2660,7 @@ function clampLevel(value, fallback) {
   const n = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(n))
     return fallback;
-  return Math.min(5, Math.max(0, n));
+  return Math.min(5, Math.max(0, Math.round(n)));
 }
 function cleanLabel(value) {
   if (typeof value !== "string")
@@ -2064,6 +2678,10 @@ function validateThreadLabel(value) {
   if (label.length < 3 || label.length > 80 || /[.!?;\n]/.test(label) || DIRECTIVE_PREFIX.test(label))
     return null;
   return label;
+}
+function slugId(prefix, label) {
+  const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
+  return `${prefix}-${slug || "item"}`;
 }
 function normalizeStringList(value, limit) {
   if (!Array.isArray(value))
@@ -2123,6 +2741,27 @@ function normalizeThreads(value) {
   }
   return out;
 }
+function normalizePressures(value) {
+  if (!Array.isArray(value))
+    return [];
+  const out = [];
+  for (const item of value) {
+    const obj = asRecord2(item);
+    const label = cleanLabel(obj.label);
+    if (!label)
+      continue;
+    const status = cleanLabel(obj.status) === "resolved" ? "resolved" : "active";
+    out.push({
+      id: cleanLabel(obj.id) || `pressure-${out.length + 1}`,
+      label,
+      status,
+      lastAdvanced: Number.isFinite(Number(obj.lastAdvanced)) ? Number(obj.lastAdvanced) : 0
+    });
+    if (out.length >= MAX_PRESSURES)
+      break;
+  }
+  return out;
+}
 function normalizeRelationships(value) {
   if (!Array.isArray(value))
     return [];
@@ -2135,7 +2774,7 @@ function normalizeRelationships(value) {
     const stance = Number(obj.stance);
     out.push({
       character,
-      stance: Number.isFinite(stance) ? Math.min(10, Math.max(-10, stance)) : 0,
+      stance: Number.isFinite(stance) ? Math.min(10, Math.max(-10, Math.round(stance))) : 0,
       updatedTurn: Number.isFinite(Number(obj.updatedTurn)) ? Number(obj.updatedTurn) : 0
     });
     if (out.length >= MAX_RELATIONSHIPS)
@@ -2143,10 +2782,82 @@ function normalizeRelationships(value) {
   }
   return out;
 }
+function normalizeLocks(value) {
+  const obj = asRecord2(value);
+  const locks = {};
+  for (const key of LOCK_KEYS) {
+    if (obj[key] === true)
+      locks[key] = true;
+  }
+  return locks;
+}
+function normalizeSpatialActors(value) {
+  if (!Array.isArray(value))
+    return [];
+  const seen = new Set;
+  const out = [];
+  for (const item of value) {
+    const obj = asRecord2(item);
+    const name = cleanLabel(obj.name).slice(0, 80);
+    if (!name || seen.has(name.toLowerCase()))
+      continue;
+    seen.add(name.toLowerCase());
+    out.push({
+      id: cleanLabel(obj.id) || slugId("actor", name),
+      name,
+      zone: cleanLabel(obj.zone).slice(0, 80),
+      posture: cleanLabel(obj.posture).slice(0, 140),
+      orientation: cleanLabel(obj.orientation).slice(0, 140),
+      holding: cleanLabel(obj.holding).slice(0, 120),
+      ...obj.locked === true ? { locked: true } : {},
+      updatedTurn: Number.isFinite(Number(obj.updatedTurn)) ? Number(obj.updatedTurn) : 0
+    });
+    if (out.length >= MAX_SPATIAL_ACTORS)
+      break;
+  }
+  return out;
+}
+function normalizeSpatialObjects(value) {
+  if (!Array.isArray(value))
+    return [];
+  const seen = new Set;
+  const out = [];
+  for (const item of value) {
+    const obj = asRecord2(item);
+    const name = cleanLabel(obj.name).slice(0, 80);
+    if (!name || seen.has(name.toLowerCase()))
+      continue;
+    seen.add(name.toLowerCase());
+    out.push({
+      id: cleanLabel(obj.id) || slugId("obj", name),
+      name,
+      zone: cleanLabel(obj.zone).slice(0, 80),
+      state: cleanLabel(obj.state).slice(0, 120)
+    });
+    if (out.length >= MAX_SPATIAL_OBJECTS)
+      break;
+  }
+  return out;
+}
+function normalizePhysicalSpace(value) {
+  const obj = asRecord2(value);
+  if (Object.keys(obj).length === 0)
+    return defaultPhysicalSpace();
+  const layoutNotes = typeof obj.layoutNotes === "string" ? obj.layoutNotes.replace(/\s+/g, " ").trim().slice(0, 280) : "";
+  return {
+    layoutNotes,
+    zones: normalizeStringList(obj.zones, MAX_ZONES).map((z) => z.slice(0, 80)),
+    actors: normalizeSpatialActors(obj.actors),
+    objects: normalizeSpatialObjects(obj.objects)
+  };
+}
 function normalizeWorldState(value) {
   const obj = asRecord2(value);
   if (Object.keys(obj).length === 0)
     return defaultWorldState();
+  if (obj.state && typeof obj.state === "object" && !Array.isArray(obj.state) && "checkpoints" in obj) {
+    return normalizeWorldState(obj.state);
+  }
   const location = cleanLabel(obj.location);
   return {
     version: WORLD_STATE_VERSION,
@@ -2157,9 +2868,50 @@ function normalizeWorldState(value) {
     characters: normalizeStringList(obj.characters, MAX_CHARACTERS),
     hooks: normalizeHooks(obj.hooks),
     threads: normalizeThreads(obj.threads),
+    offscreenPressures: normalizePressures(obj.offscreenPressures),
     relationships: normalizeRelationships(obj.relationships),
+    space: normalizePhysicalSpace(obj.space),
     clockMinutes: Number.isFinite(Number(obj.clockMinutes)) ? Math.max(0, Math.floor(Number(obj.clockMinutes))) : 0,
+    lockedFields: normalizeLocks(obj.lockedFields),
     updatedAt: Number.isFinite(Number(obj.updatedAt)) ? Number(obj.updatedAt) : 0
+  };
+}
+function normalizeCheckpoints(value) {
+  if (!Array.isArray(value))
+    return [];
+  const out = [];
+  for (const item of value) {
+    const obj = asRecord2(item);
+    const messageId = cleanLabel(obj.messageId);
+    if (!messageId)
+      continue;
+    const swipeId = Number.isFinite(Number(obj.swipeId)) ? Math.max(0, Math.floor(Number(obj.swipeId))) : 0;
+    const parentMessageId = cleanLabel(obj.parentMessageId) || null;
+    out.push({
+      messageId,
+      swipeId,
+      parentMessageId,
+      state: normalizeWorldState(obj.state),
+      committedAt: Number.isFinite(Number(obj.committedAt)) ? Number(obj.committedAt) : 0
+    });
+  }
+  return out.slice(-MAX_CHECKPOINTS);
+}
+function normalizeWorldStateDocument(value) {
+  const obj = asRecord2(value);
+  if (Object.keys(obj).length === 0)
+    return defaultWorldStateDocument();
+  if (obj.state && typeof obj.state === "object" && !Array.isArray(obj.state)) {
+    return {
+      version: 2,
+      state: normalizeWorldState(obj.state),
+      checkpoints: normalizeCheckpoints(obj.checkpoints)
+    };
+  }
+  return {
+    version: 2,
+    state: normalizeWorldState(obj),
+    checkpoints: []
   };
 }
 function upsertByLabel(list, entry, limit) {
@@ -2170,38 +2922,192 @@ function upsertByLabel(list, entry, limit) {
   next[index] = entry;
   return next;
 }
+function ensureZone(zones, zone) {
+  const cleaned = cleanLabel(zone).slice(0, 80);
+  if (!cleaned)
+    return zones;
+  if (zones.some((existing) => existing.toLowerCase() === cleaned.toLowerCase()))
+    return zones;
+  return [...zones, cleaned].slice(0, MAX_ZONES);
+}
+function applySpatialPatch(space, patch, turn, spaceLocked = false) {
+  let layoutNotes = space.layoutNotes;
+  let zones = [...space.zones];
+  let actors = space.actors.map((actor) => ({ ...actor }));
+  let objects = space.objects.map((object) => ({ ...object }));
+  if (!spaceLocked) {
+    if (patch.layoutNotes === null)
+      layoutNotes = "";
+    else if (typeof patch.layoutNotes === "string" && patch.layoutNotes.trim()) {
+      layoutNotes = patch.layoutNotes.replace(/\s+/g, " ").trim().slice(0, 280);
+    }
+    if (patch.zonesReplace?.length) {
+      zones = normalizeStringList(patch.zonesReplace, MAX_ZONES).map((z) => z.slice(0, 80));
+    }
+    if (patch.zonesAdd?.length) {
+      zones = normalizeStringList([...zones, ...patch.zonesAdd], MAX_ZONES).map((z) => z.slice(0, 80));
+    }
+    if (patch.zonesRemove?.length) {
+      const removed = new Set(patch.zonesRemove.map((z) => cleanLabel(z).toLowerCase()).filter(Boolean));
+      zones = zones.filter((z) => !removed.has(z.toLowerCase()));
+    }
+  }
+  if (patch.actorsRemove?.length) {
+    const removed = new Set(patch.actorsRemove.map((name) => cleanLabel(name).toLowerCase()).filter(Boolean));
+    actors = actors.filter((actor) => actor.locked === true || !removed.has(actor.name.toLowerCase()));
+  }
+  if (patch.actorsUpsert?.length) {
+    for (const incoming of patch.actorsUpsert) {
+      const name = cleanLabel(incoming.name).slice(0, 80);
+      if (!name)
+        continue;
+      const idx = actors.findIndex((actor) => actor.name.toLowerCase() === name.toLowerCase());
+      if (idx !== -1) {
+        const existing = actors[idx];
+        if (existing.locked === true)
+          continue;
+        const nextZone = incoming.zone !== undefined ? cleanLabel(incoming.zone).slice(0, 80) : existing.zone;
+        actors[idx] = {
+          ...existing,
+          zone: nextZone,
+          posture: incoming.posture !== undefined ? cleanLabel(incoming.posture).slice(0, 140) : existing.posture,
+          orientation: incoming.orientation !== undefined ? cleanLabel(incoming.orientation).slice(0, 140) : existing.orientation,
+          holding: incoming.holding !== undefined ? cleanLabel(incoming.holding).slice(0, 120) : existing.holding,
+          updatedTurn: turn
+        };
+        if (!spaceLocked && nextZone)
+          zones = ensureZone(zones, nextZone);
+      } else {
+        const nextZone = cleanLabel(incoming.zone).slice(0, 80);
+        actors.push({
+          id: slugId("actor", name),
+          name,
+          zone: nextZone,
+          posture: cleanLabel(incoming.posture).slice(0, 140),
+          orientation: cleanLabel(incoming.orientation).slice(0, 140),
+          holding: cleanLabel(incoming.holding).slice(0, 120),
+          updatedTurn: turn
+        });
+        if (!spaceLocked && nextZone)
+          zones = ensureZone(zones, nextZone);
+      }
+    }
+    actors = actors.slice(-MAX_SPATIAL_ACTORS);
+  }
+  if (patch.objectsRemove?.length) {
+    const removed = new Set(patch.objectsRemove.map((name) => cleanLabel(name).toLowerCase()).filter(Boolean));
+    objects = objects.filter((object) => !removed.has(object.name.toLowerCase()));
+  }
+  if (patch.objectsUpsert?.length) {
+    for (const incoming of patch.objectsUpsert) {
+      const name = cleanLabel(incoming.name).slice(0, 80);
+      if (!name)
+        continue;
+      const idx = objects.findIndex((object) => object.name.toLowerCase() === name.toLowerCase());
+      if (idx !== -1) {
+        const existing = objects[idx];
+        const nextZone = incoming.zone !== undefined ? cleanLabel(incoming.zone).slice(0, 80) : existing.zone;
+        objects[idx] = {
+          ...existing,
+          zone: nextZone,
+          state: incoming.state !== undefined ? cleanLabel(incoming.state).slice(0, 120) : existing.state
+        };
+        if (!spaceLocked && nextZone)
+          zones = ensureZone(zones, nextZone);
+      } else {
+        const nextZone = cleanLabel(incoming.zone).slice(0, 80);
+        objects.push({
+          id: slugId("obj", name),
+          name,
+          zone: nextZone,
+          state: cleanLabel(incoming.state).slice(0, 120)
+        });
+        if (!spaceLocked && nextZone)
+          zones = ensureZone(zones, nextZone);
+      }
+    }
+    objects = objects.slice(-MAX_SPATIAL_OBJECTS);
+  }
+  return { layoutNotes, zones, actors, objects };
+}
 function applyWorldStatePatch(state, patch, turn) {
-  const next = { ...state, turn, updatedAt: Date.now() };
-  if (patch.location !== undefined)
+  const locks = state.lockedFields ?? {};
+  const baseSpace = state.space ?? defaultPhysicalSpace();
+  const next = {
+    ...state,
+    characters: [...state.characters],
+    hooks: [...state.hooks],
+    threads: [...state.threads],
+    offscreenPressures: [...state.offscreenPressures],
+    relationships: [...state.relationships],
+    space: {
+      layoutNotes: baseSpace.layoutNotes,
+      zones: [...baseSpace.zones],
+      actors: baseSpace.actors.map((actor) => ({ ...actor })),
+      objects: baseSpace.objects.map((object) => ({ ...object }))
+    },
+    lockedFields: { ...locks },
+    turn,
+    updatedAt: Date.now()
+  };
+  if (patch.location !== undefined && !locks.location)
     next.location = cleanLabel(patch.location) || null;
-  if (patch.danger !== undefined)
+  if (patch.danger !== undefined && !locks.danger)
     next.danger = clampLevel(patch.danger, next.danger);
-  if (patch.tension !== undefined)
+  if (patch.tension !== undefined && !locks.tension)
     next.tension = clampLevel(patch.tension, next.tension);
-  if (patch.characters !== undefined)
-    next.characters = normalizeStringList(patch.characters, MAX_CHARACTERS);
-  if (patch.clockAdvanceMinutes)
+  if (!locks.characters) {
+    if (patch.characters !== undefined) {
+      next.characters = normalizeStringList(patch.characters, MAX_CHARACTERS);
+    }
+    if (patch.charactersAdd?.length) {
+      next.characters = normalizeStringList([...next.characters, ...patch.charactersAdd], MAX_CHARACTERS);
+    }
+    if (patch.charactersRemove?.length) {
+      const removed = new Set(patch.charactersRemove.map((name) => cleanLabel(name).toLowerCase()).filter(Boolean));
+      next.characters = next.characters.filter((name) => !removed.has(name.toLowerCase()));
+    }
+  }
+  if (patch.clockAdvanceMinutes && !locks.clockMinutes) {
     next.clockMinutes = Math.max(0, next.clockMinutes + Math.floor(patch.clockAdvanceMinutes));
+  }
   if (patch.hook) {
     const label = cleanLabel(patch.hook.label);
     if (label) {
       next.hooks = upsertByLabel(next.hooks, {
-        id: `hook-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}`,
+        id: slugId("hook", label),
         label,
         lastAdvanced: turn,
         stale: patch.hook.stale === true
       }, MAX_HOOKS);
     }
   }
+  if (patch.hookResolve) {
+    const target = cleanLabel(patch.hookResolve).toLowerCase();
+    if (target) {
+      next.hooks = next.hooks.map((hook) => hook.label.toLowerCase() === target || hook.label.toLowerCase().includes(target) ? { ...hook, stale: true, lastAdvanced: turn } : hook);
+    }
+  }
   if (patch.thread) {
     const label = cleanLabel(patch.thread.label);
     if (label) {
       next.threads = upsertByLabel(next.threads, {
-        id: `thread-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}`,
+        id: slugId("thread", label),
         label,
         status: patch.thread.status,
         lastAdvanced: turn
       }, MAX_THREADS);
+    }
+  }
+  if (patch.pressure) {
+    const label = cleanLabel(patch.pressure.label);
+    if (label) {
+      next.offscreenPressures = upsertByLabel(next.offscreenPressures, {
+        id: slugId("pressure", label),
+        label,
+        status: patch.pressure.status,
+        lastAdvanced: turn
+      }, MAX_PRESSURES);
     }
   }
   if (patch.relationship) {
@@ -2210,8 +3116,8 @@ function applyWorldStatePatch(state, patch, turn) {
       const index = next.relationships.findIndex((item) => item.character.toLowerCase() === character.toLowerCase());
       const existing = index === -1 ? { character, stance: 0, updatedTurn: turn } : next.relationships[index];
       const updated = {
-        character,
-        stance: Math.min(10, Math.max(-10, existing.stance + patch.relationship.stance)),
+        character: existing.character,
+        stance: Math.min(10, Math.max(-10, Math.round(existing.stance + patch.relationship.stance))),
         updatedTurn: turn
       };
       const list = [...next.relationships];
@@ -2221,6 +3127,208 @@ function applyWorldStatePatch(state, patch, turn) {
         list[index] = updated;
       next.relationships = list.slice(-MAX_RELATIONSHIPS);
     }
+  }
+  if (patch.spatialPatch) {
+    next.space = applySpatialPatch(next.space, patch.spatialPatch, turn, Boolean(locks.space));
+  }
+  return next;
+}
+function applyManualWorldStateEdit(state, edit) {
+  const baseSpace = state.space ?? defaultPhysicalSpace();
+  const next = {
+    ...state,
+    characters: [...state.characters],
+    hooks: [...state.hooks],
+    threads: [...state.threads],
+    offscreenPressures: [...state.offscreenPressures],
+    relationships: [...state.relationships],
+    space: {
+      layoutNotes: baseSpace.layoutNotes,
+      zones: [...baseSpace.zones],
+      actors: baseSpace.actors.map((actor) => ({ ...actor })),
+      objects: baseSpace.objects.map((object) => ({ ...object }))
+    },
+    lockedFields: { ...state.lockedFields },
+    updatedAt: Date.now()
+  };
+  if (edit.location !== undefined)
+    next.location = cleanLabel(edit.location) || null;
+  if (edit.danger !== undefined)
+    next.danger = clampLevel(edit.danger, next.danger);
+  if (edit.tension !== undefined)
+    next.tension = clampLevel(edit.tension, next.tension);
+  if (edit.clockMinutes !== undefined && Number.isFinite(Number(edit.clockMinutes))) {
+    next.clockMinutes = Math.max(0, Math.floor(Number(edit.clockMinutes)));
+  }
+  if (edit.clockAdvanceMinutes && Number.isFinite(Number(edit.clockAdvanceMinutes))) {
+    next.clockMinutes = Math.max(0, next.clockMinutes + Math.floor(Number(edit.clockAdvanceMinutes)));
+  }
+  if (edit.addCharacter) {
+    const name = cleanLabel(edit.addCharacter);
+    if (name)
+      next.characters = normalizeStringList([...next.characters, name], MAX_CHARACTERS);
+  }
+  if (edit.removeCharacter) {
+    const target = cleanLabel(edit.removeCharacter).toLowerCase();
+    next.characters = next.characters.filter((item) => item.toLowerCase() !== target);
+  }
+  if (edit.addThread) {
+    const label = cleanLabel(edit.addThread);
+    if (label) {
+      next.threads = upsertByLabel(next.threads, {
+        id: slugId("thread", label),
+        label,
+        status: "open",
+        lastAdvanced: next.turn
+      }, MAX_THREADS);
+    }
+  }
+  if (edit.setThreadStatus) {
+    const { id, status } = edit.setThreadStatus;
+    if (["open", "resolved", "dormant", "abandoned"].includes(status)) {
+      next.threads = next.threads.map((thread) => thread.id === id ? { ...thread, status, lastAdvanced: next.turn } : thread);
+    }
+  }
+  if (edit.removeThread) {
+    next.threads = next.threads.filter((thread) => thread.id !== edit.removeThread);
+  }
+  if (edit.addHook) {
+    const label = cleanLabel(edit.addHook);
+    if (label) {
+      next.hooks = upsertByLabel(next.hooks, {
+        id: slugId("hook", label),
+        label,
+        lastAdvanced: next.turn,
+        stale: false
+      }, MAX_HOOKS);
+    }
+  }
+  if (edit.toggleHookStale) {
+    next.hooks = next.hooks.map((hook) => hook.id === edit.toggleHookStale ? { ...hook, stale: !hook.stale, lastAdvanced: next.turn } : hook);
+  }
+  if (edit.removeHook) {
+    next.hooks = next.hooks.filter((hook) => hook.id !== edit.removeHook);
+  }
+  if (edit.addPressure) {
+    const label = cleanLabel(edit.addPressure);
+    if (label) {
+      next.offscreenPressures = upsertByLabel(next.offscreenPressures, {
+        id: slugId("pressure", label),
+        label,
+        status: "active",
+        lastAdvanced: next.turn
+      }, MAX_PRESSURES);
+    }
+  }
+  if (edit.setPressureStatus) {
+    const { id, status } = edit.setPressureStatus;
+    if (status === "active" || status === "resolved") {
+      next.offscreenPressures = next.offscreenPressures.map((pressure) => pressure.id === id ? { ...pressure, status, lastAdvanced: next.turn } : pressure);
+    }
+  }
+  if (edit.removePressure) {
+    next.offscreenPressures = next.offscreenPressures.filter((pressure) => pressure.id !== edit.removePressure);
+  }
+  if (edit.setRelationship) {
+    const character = cleanLabel(edit.setRelationship.character);
+    if (character) {
+      const index = next.relationships.findIndex((item) => item.character.toLowerCase() === character.toLowerCase());
+      const baseStance = index === -1 ? 0 : next.relationships[index].stance;
+      const targetStance = typeof edit.setRelationship.delta === "number" && Number.isFinite(edit.setRelationship.delta) ? baseStance + edit.setRelationship.delta : edit.setRelationship.stance;
+      const updated = {
+        character: index === -1 ? character : next.relationships[index].character,
+        stance: Math.min(10, Math.max(-10, Math.round(Number.isFinite(targetStance) ? targetStance : baseStance))),
+        updatedTurn: next.turn
+      };
+      if (index === -1)
+        next.relationships = [...next.relationships, updated].slice(-MAX_RELATIONSHIPS);
+      else
+        next.relationships[index] = updated;
+    }
+  }
+  if (edit.removeRelationship) {
+    const target = cleanLabel(edit.removeRelationship).toLowerCase();
+    next.relationships = next.relationships.filter((item) => item.character.toLowerCase() !== target);
+  }
+  if (edit.setLayoutNotes !== undefined) {
+    next.space.layoutNotes = typeof edit.setLayoutNotes === "string" ? edit.setLayoutNotes.replace(/\s+/g, " ").trim().slice(0, 280) : "";
+  }
+  if (edit.addZone) {
+    next.space.zones = ensureZone(next.space.zones, edit.addZone);
+  }
+  if (edit.removeZone) {
+    const target = cleanLabel(edit.removeZone).toLowerCase();
+    next.space.zones = next.space.zones.filter((zone) => zone.toLowerCase() !== target);
+    next.space.actors = next.space.actors.map((actor) => actor.zone.toLowerCase() === target ? { ...actor, zone: "" } : actor);
+    next.space.objects = next.space.objects.map((object) => object.zone.toLowerCase() === target ? { ...object, zone: "" } : object);
+  }
+  if (edit.upsertActor) {
+    const name = cleanLabel(edit.upsertActor.name).slice(0, 80);
+    if (name) {
+      const idx = next.space.actors.findIndex((actor) => edit.upsertActor.id && actor.id === edit.upsertActor.id || actor.name.toLowerCase() === name.toLowerCase());
+      const existing = idx === -1 ? null : next.space.actors[idx];
+      const zone = edit.upsertActor.zone !== undefined ? cleanLabel(edit.upsertActor.zone).slice(0, 80) : existing?.zone ?? "";
+      const updated = {
+        id: existing?.id ?? slugId("actor", name),
+        name,
+        zone,
+        posture: edit.upsertActor.posture !== undefined ? cleanLabel(edit.upsertActor.posture).slice(0, 140) : existing?.posture ?? "",
+        orientation: edit.upsertActor.orientation !== undefined ? cleanLabel(edit.upsertActor.orientation).slice(0, 140) : existing?.orientation ?? "",
+        holding: edit.upsertActor.holding !== undefined ? cleanLabel(edit.upsertActor.holding).slice(0, 120) : existing?.holding ?? "",
+        ...existing?.locked ? { locked: true } : {},
+        updatedTurn: next.turn
+      };
+      if (idx === -1)
+        next.space.actors = [...next.space.actors, updated].slice(-MAX_SPATIAL_ACTORS);
+      else
+        next.space.actors[idx] = updated;
+      if (zone)
+        next.space.zones = ensureZone(next.space.zones, zone);
+    }
+  }
+  if (edit.removeActor) {
+    const target = cleanLabel(edit.removeActor).toLowerCase();
+    next.space.actors = next.space.actors.filter((actor) => actor.id.toLowerCase() !== target && actor.name.toLowerCase() !== target);
+  }
+  if (edit.toggleActorLock) {
+    next.space.actors = next.space.actors.map((actor) => {
+      if (actor.id !== edit.toggleActorLock.id)
+        return actor;
+      if (edit.toggleActorLock.locked)
+        return { ...actor, locked: true };
+      const { locked: _removed, ...rest } = actor;
+      return rest;
+    });
+  }
+  if (edit.upsertObject) {
+    const name = cleanLabel(edit.upsertObject.name).slice(0, 80);
+    if (name) {
+      const idx = next.space.objects.findIndex((object) => edit.upsertObject.id && object.id === edit.upsertObject.id || object.name.toLowerCase() === name.toLowerCase());
+      const existing = idx === -1 ? null : next.space.objects[idx];
+      const zone = edit.upsertObject.zone !== undefined ? cleanLabel(edit.upsertObject.zone).slice(0, 80) : existing?.zone ?? "";
+      const updated = {
+        id: existing?.id ?? slugId("obj", name),
+        name,
+        zone,
+        state: edit.upsertObject.state !== undefined ? cleanLabel(edit.upsertObject.state).slice(0, 120) : existing?.state ?? ""
+      };
+      if (idx === -1)
+        next.space.objects = [...next.space.objects, updated].slice(-MAX_SPATIAL_OBJECTS);
+      else
+        next.space.objects[idx] = updated;
+      if (zone)
+        next.space.zones = ensureZone(next.space.zones, zone);
+    }
+  }
+  if (edit.removeObject) {
+    const target = cleanLabel(edit.removeObject).toLowerCase();
+    next.space.objects = next.space.objects.filter((object) => object.id.toLowerCase() !== target && object.name.toLowerCase() !== target);
+  }
+  if (edit.toggleLock && LOCK_KEYS.includes(edit.toggleLock.field)) {
+    if (edit.toggleLock.locked)
+      next.lockedFields[edit.toggleLock.field] = true;
+    else
+      delete next.lockedFields[edit.toggleLock.field];
   }
   return next;
 }
@@ -2236,6 +3344,12 @@ function readNumber(records, gateId) {
     return null;
   return record.value;
 }
+function readBoolean(records, gateId) {
+  const record = records.find((entry) => entry.gateId === gateId);
+  if (!record || record.usedFallback || typeof record.value !== "boolean")
+    return null;
+  return record.value;
+}
 var CLOCK_MINUTES = { none: 0, minutes: 5, hours: 120, day: 1440 };
 var THREAD_STATUS = {
   continue: "open",
@@ -2243,28 +3357,79 @@ var THREAD_STATUS = {
   dormant: "dormant",
   abandoned: "abandoned"
 };
-function commitWorldState(state, records, threadLabel) {
+function commitWorldState(state, records, threadLabel, extras = {}) {
   const turn = state.turn + 1;
   const patch = {};
-  const sceneChanged = records.find((record) => record.gateId === "scene_state_tracking");
-  const tensionDelta = readNumber(records, "scene_state_diff");
-  const relationshipDelta = readNumber(records, "relationship_deltas");
-  const shouldUpdate = sceneChanged ? sceneChanged.value === true && !sceneChanged.usedFallback : tensionDelta !== null || relationshipDelta !== null;
-  if (shouldUpdate) {
-    if (tensionDelta !== null)
-      patch.tension = tensionDelta;
-    if (relationshipDelta !== null)
-      patch.relationship = { character: "scene", stance: Math.round(relationshipDelta - 2) };
-    const clock = readChoice(records, "time_clock");
-    if (clock)
-      patch.clockAdvanceMinutes = CLOCK_MINUTES[clock] ?? 0;
-    const entry = readChoice(records, "npc_entry_exit");
-    if (entry === "enter_new")
+  const allRecords = extras.gateRecords?.length ? [...extras.gateRecords, ...records] : records;
+  const directorPatch = extras.directorPatch ?? null;
+  const jevUsed = extras.jevUsed ?? allRecords.length > 0;
+  const sceneChanged = allRecords.find((record) => record.gateId === "scene_state_tracking");
+  const claimExtracted = readBoolean(allRecords, "claim_extraction");
+  const tensionScore = readNumber(allRecords, "scene_state_diff");
+  const relationshipScore = readNumber(allRecords, "relationship_deltas");
+  const clockChoice = readChoice(allRecords, "time_clock");
+  const npcEntryChoice = readChoice(allRecords, "npc_entry_exit");
+  const lifecycle = readChoice(allRecords, "thread_lifecycle");
+  const sceneTrackingExplicitlyYes = Boolean(sceneChanged && !sceneChanged.usedFallback && sceneChanged.value === true);
+  const allowJevStateMutations = !jevUsed ? false : sceneChanged ? sceneTrackingExplicitlyYes : Boolean(tensionScore !== null || relationshipScore !== null || clockChoice || npcEntryChoice || lifecycle);
+  const allowJevConcreteClaims = claimExtracted !== false;
+  if (directorPatch) {
+    if (directorPatch.location !== undefined)
+      patch.location = directorPatch.location;
+    if (directorPatch.dangerDelta)
+      patch.danger = clampLevel(state.danger + directorPatch.dangerDelta, state.danger);
+    if (directorPatch.tensionDelta)
+      patch.tension = clampLevel(state.tension + directorPatch.tensionDelta, state.tension);
+    if (directorPatch.charactersAdd?.length)
+      patch.charactersAdd = directorPatch.charactersAdd;
+    if (directorPatch.charactersRemove?.length)
+      patch.charactersRemove = directorPatch.charactersRemove;
+    if (directorPatch.hookAdd)
+      patch.hook = { label: directorPatch.hookAdd, stale: false };
+    if (directorPatch.hookResolve)
+      patch.hookResolve = directorPatch.hookResolve;
+    if (directorPatch.pressureAdd)
+      patch.pressure = { label: directorPatch.pressureAdd, status: "active" };
+    if (directorPatch.pressureResolve)
+      patch.pressure = { label: directorPatch.pressureResolve, status: "resolved" };
+    if (directorPatch.clockAdvanceMinutes)
+      patch.clockAdvanceMinutes = directorPatch.clockAdvanceMinutes;
+    if (directorPatch.relationshipDelta) {
+      patch.relationship = {
+        character: directorPatch.relationshipDelta.character,
+        stance: directorPatch.relationshipDelta.delta
+      };
+    }
+    if (directorPatch.space) {
+      patch.spatialPatch = directorPatch.space;
+    }
+  }
+  if (allowJevStateMutations) {
+    if (patch.tension === undefined && tensionScore !== null) {
+      const delta = Math.round(tensionScore - 2);
+      if (delta !== 0)
+        patch.tension = clampLevel(state.tension + delta, state.tension);
+    }
+    if (!patch.relationship && relationshipScore !== null) {
+      const delta = Math.round(relationshipScore - 2);
+      if (delta !== 0) {
+        const target = cleanLabel(extras.activeCharacterName) || "scene";
+        patch.relationship = { character: target, stance: delta };
+      }
+    }
+    if (!patch.clockAdvanceMinutes && clockChoice) {
+      const minutes = CLOCK_MINUTES[clockChoice] ?? 0;
+      if (minutes > 0)
+        patch.clockAdvanceMinutes = minutes;
+    }
+    if (allowJevConcreteClaims && npcEntryChoice === "enter_new" && !patch.hook && !patch.charactersAdd?.length) {
       patch.hook = { label: "A new character has entered the scene", stale: false };
-    const lifecycle = readChoice(records, "thread_lifecycle");
-    const status = lifecycle ? THREAD_STATUS[lifecycle] : undefined;
-    const label = validateThreadLabel(threadLabel);
-    if (status && label && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
+    }
+  }
+  const label = validateThreadLabel(threadLabel);
+  if (label) {
+    const status = lifecycle ? THREAD_STATUS[lifecycle] : "open";
+    if (status && (status === "open" || state.threads.some((thread) => thread.label.toLowerCase() === label.toLowerCase()))) {
       patch.thread = { label, status };
     }
   }
@@ -2272,6 +3437,150 @@ function commitWorldState(state, records, threadLabel) {
     return { ...state, turn, updatedAt: Date.now() };
   }
   return applyWorldStatePatch(state, patch, turn);
+}
+function resolveBaselineForGeneration(doc, options) {
+  const { generationType, excludeMessageId } = options;
+  if ((generationType === "swipe" || generationType === "regenerate") && excludeMessageId && doc.checkpoints.length > 0) {
+    const firstMatch = doc.checkpoints.findIndex((cp) => cp.messageId === excludeMessageId);
+    if (firstMatch > 0)
+      return normalizeWorldState(doc.checkpoints[firstMatch - 1].state);
+    if (firstMatch === 0)
+      return defaultWorldState();
+  }
+  return doc.state;
+}
+function recordWorldStateCheckpoint(doc, checkpoint) {
+  const filtered = doc.checkpoints.filter((entry) => !(entry.messageId === checkpoint.messageId && entry.swipeId === checkpoint.swipeId));
+  const checkpoints = [...filtered, checkpoint].slice(-MAX_CHECKPOINTS);
+  return {
+    version: 2,
+    state: checkpoint.state,
+    checkpoints
+  };
+}
+function syncWorldStateForSwipe(doc, messageId, swipeId, action, activeSwipeId = swipeId) {
+  if (!messageId)
+    return doc;
+  let checkpoints = [...doc.checkpoints];
+  if (action === "deleted") {
+    checkpoints = checkpoints.filter((entry) => !(entry.messageId === messageId && entry.swipeId === swipeId)).map((entry) => entry.messageId === messageId && entry.swipeId > swipeId ? { ...entry, swipeId: entry.swipeId - 1 } : entry);
+  }
+  const exact = checkpoints.find((entry) => entry.messageId === messageId && entry.swipeId === activeSwipeId);
+  if (exact) {
+    return { version: 2, state: normalizeWorldState(exact.state), checkpoints };
+  }
+  if (action === "navigated" || action === "deleted") {
+    const firstForMsg = checkpoints.findIndex((entry) => entry.messageId === messageId);
+    if (firstForMsg > 0) {
+      return { version: 2, state: normalizeWorldState(checkpoints[firstForMsg - 1].state), checkpoints };
+    }
+    if (firstForMsg === 0) {
+      return { version: 2, state: defaultWorldState(), checkpoints };
+    }
+  }
+  return { version: 2, state: doc.state, checkpoints };
+}
+function rollbackWorldStateForDeletedMessages(doc, deletedMessageIds) {
+  const deleted = new Set(deletedMessageIds.filter(Boolean));
+  if (deleted.size === 0 || doc.checkpoints.length === 0)
+    return doc;
+  const hadMatch = doc.checkpoints.some((entry) => deleted.has(entry.messageId));
+  if (!hadMatch)
+    return doc;
+  const remaining = doc.checkpoints.filter((entry) => !deleted.has(entry.messageId));
+  const latest = remaining.at(-1);
+  return {
+    version: 2,
+    state: latest ? normalizeWorldState(latest.state) : defaultWorldState(),
+    checkpoints: remaining
+  };
+}
+function forkWorldStateDocument(doc, forkedAtMessageId) {
+  if (!forkedAtMessageId || doc.checkpoints.length === 0) {
+    return {
+      version: 2,
+      state: normalizeWorldState(doc.state),
+      checkpoints: doc.checkpoints.map((cp) => ({ ...cp, state: normalizeWorldState(cp.state) }))
+    };
+  }
+  let cutoff = -1;
+  for (let i = doc.checkpoints.length - 1;i >= 0; i -= 1) {
+    if (doc.checkpoints[i].messageId === forkedAtMessageId) {
+      cutoff = i;
+      break;
+    }
+  }
+  if (cutoff === -1) {
+    return {
+      version: 2,
+      state: normalizeWorldState(doc.state),
+      checkpoints: doc.checkpoints.map((cp) => ({ ...cp, state: normalizeWorldState(cp.state) }))
+    };
+  }
+  const trimmed = doc.checkpoints.slice(0, cutoff + 1).map((cp) => ({ ...cp, state: normalizeWorldState(cp.state) }));
+  return {
+    version: 2,
+    state: normalizeWorldState(trimmed[trimmed.length - 1].state),
+    checkpoints: trimmed
+  };
+}
+function formatSpatialActorSummary(actor) {
+  const details = [
+    actor.posture || null,
+    actor.orientation || null,
+    actor.holding ? `holding ${actor.holding}` : null
+  ].filter(Boolean);
+  return details.length ? `${actor.name} (${details.join("; ")})` : actor.name;
+}
+function projectSpatialState(state, includeSetting = true) {
+  const space = state.space ?? defaultPhysicalSpace();
+  const hasContent = Boolean(space.layoutNotes || space.zones.length || space.actors.length || space.objects.length);
+  if (!hasContent)
+    return null;
+  const lines = [];
+  if (includeSetting && state.location)
+    lines.push(`Setting: ${state.location}`);
+  if (space.layoutNotes)
+    lines.push(`Layout: ${space.layoutNotes}`);
+  const orderedZones = [...space.zones];
+  const seenZones = new Set(orderedZones.map((z) => z.toLowerCase()));
+  for (const actor of space.actors) {
+    if (actor.zone && !seenZones.has(actor.zone.toLowerCase())) {
+      orderedZones.push(actor.zone);
+      seenZones.add(actor.zone.toLowerCase());
+    }
+  }
+  for (const object of space.objects) {
+    if (object.zone && !seenZones.has(object.zone.toLowerCase())) {
+      orderedZones.push(object.zone);
+      seenZones.add(object.zone.toLowerCase());
+    }
+  }
+  for (const zone of orderedZones) {
+    const key = zone.toLowerCase();
+    const actorsInZone = space.actors.filter((actor) => actor.zone.toLowerCase() === key);
+    const objectsInZone = space.objects.filter((object) => object.zone.toLowerCase() === key);
+    const segments = [];
+    if (actorsInZone.length)
+      segments.push(actorsInZone.map(formatSpatialActorSummary).join(", "));
+    if (objectsInZone.length) {
+      segments.push(`Props: ${objectsInZone.map((o) => o.state ? `${o.name} (${o.state})` : o.name).join(", ")}`);
+    }
+    lines.push(segments.length ? `- ${zone}: ${segments.join(" \xB7 ")}` : `- ${zone}: (empty)`);
+  }
+  const unassignedActors = space.actors.filter((actor) => !actor.zone);
+  const unassignedObjects = space.objects.filter((object) => !object.zone);
+  if (unassignedActors.length || unassignedObjects.length) {
+    const segments = [];
+    if (unassignedActors.length)
+      segments.push(unassignedActors.map(formatSpatialActorSummary).join(", "));
+    if (unassignedObjects.length) {
+      segments.push(`Props: ${unassignedObjects.map((o) => o.state ? `${o.name} (${o.state})` : o.name).join(", ")}`);
+    }
+    lines.push(`- Unassigned: ${segments.join(" \xB7 ")}`);
+  }
+  return lines.join(`
+`);
 }
 function projectWorldState(state) {
   const lines = [];
@@ -2284,6 +3593,10 @@ function projectWorldState(state) {
   if (openThreads.length) {
     lines.push(`Open threads: ${openThreads.map((thread) => `${thread.label} (${thread.status})`).join("; ")}`);
   }
+  const activePressures = state.offscreenPressures.filter((pressure) => pressure.status === "active");
+  if (activePressures.length) {
+    lines.push(`Offscreen pressures: ${activePressures.map((pressure) => pressure.label).join("; ")}`);
+  }
   const activeHooks = state.hooks.filter((hook) => !hook.stale);
   if (activeHooks.length)
     lines.push(`Open hooks: ${activeHooks.map((hook) => hook.label).join("; ")}`);
@@ -2295,6 +3608,10 @@ function projectWorldState(state) {
       lines.push(`Relationship shifts: ${notable.map((relationship) => `${relationship.character} ${relationship.stance > 0 ? "+" : ""}${relationship.stance}`).join(", ")}`);
     }
   }
+  const spatial = projectSpatialState(state, false);
+  if (spatial)
+    lines.push(`Physical space:
+${spatial}`);
   return lines.join(`
 `);
 }
@@ -2302,21 +3619,21 @@ function worldStatePath(chatId) {
   const safe = chatId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "unscoped";
   return `chats/${safe}/world.json`;
 }
-async function loadWorldState(storage, chatId, userId, enabled = DEFAULT_JEV_SETTINGS.worldStateEnabled) {
+async function loadWorldStateDocument(storage, chatId, userId, enabled = DEFAULT_JEV_SETTINGS.worldStateEnabled) {
   if (!enabled || !chatId || !storage?.getJson)
-    return defaultWorldState();
+    return defaultWorldStateDocument();
   try {
     const stored = await storage.getJson(worldStatePath(chatId), { fallback: {}, userId: userId ?? undefined });
-    return normalizeWorldState(stored);
+    return normalizeWorldStateDocument(stored);
   } catch {
-    return defaultWorldState();
+    return defaultWorldStateDocument();
   }
 }
-async function saveWorldState(storage, chatId, state, userId) {
+async function saveWorldStateDocument(storage, chatId, doc, userId) {
   if (!chatId || !storage?.setJson)
     return;
   try {
-    await storage.setJson(worldStatePath(chatId), state, { indent: 2, userId: userId ?? undefined });
+    await storage.setJson(worldStatePath(chatId), doc, { indent: 2, userId: userId ?? undefined });
   } catch {}
 }
 
@@ -2329,12 +3646,18 @@ var MAX_JEV_PHASE_MS = 15000;
 var DIRECTOR_RESERVE_MS = 20000;
 var lastFrontendUserId = null;
 var chatUserIds = new Map;
+var activeUserChats = new Map;
+var activeLivePhases = new Map;
 var directorBusy = new KeyedOperationLock;
+var spatialSyncBusy = new KeyedOperationLock;
 var runLogWrites = new Map;
 var interceptorRegistered = false;
 var activeGenerationIds = new Map;
+var generationSpatialContexts = new Map;
+var BACKGROUND_SPATIAL_SYNC_TIMEOUT_MS = 20000;
 var pendingCommits = new Map;
 var generationRunIds = new Map;
+var COMPACTED_DIRECTOR_HISTORY_LIMIT = 6;
 function generationChatKey(userId, chatId) {
   return JSON.stringify([userId, chatId]);
 }
@@ -2346,6 +3669,13 @@ class ControllerTimeoutError extends Error {
   constructor(timeoutMs) {
     super(`LumiWorld controller timed out after ${Math.round(timeoutMs / 1000)}s.`);
     this.name = "ControllerTimeoutError";
+  }
+}
+
+class ControllerAbortedError extends Error {
+  constructor(message = "LumiWorld controller request was cancelled.") {
+    super(message);
+    this.name = "ControllerAbortedError";
   }
 }
 
@@ -2483,6 +3813,55 @@ function extractPersonaId(value) {
 }
 function extractCharacterId(value) {
   return readContextString(value, ["characterId", "character_id", "targetCharacterId", "target_character_id"]);
+}
+function extractExcludeMessageId(value) {
+  return readContextString(value, ["excludeMessageId", "exclude_message_id"]);
+}
+function extractRejectedSwipe(value) {
+  return readContextString(value, ["rejectedSwipe", "rejected_swipe"]);
+}
+function extractRegenFeedback(value) {
+  return readContextString(value, ["regenFeedback", "regen_feedback"]);
+}
+function extractSignal(value) {
+  if (!value || typeof value !== "object")
+    return;
+  const sig = value.signal;
+  return sig && typeof sig === "object" && "aborted" in sig ? sig : undefined;
+}
+function extractDeadlineAt(value) {
+  if (!value || typeof value !== "object")
+    return null;
+  const raw = value.interceptorDeadlineAt;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+function emitTurnPhase(userId, chatId, stage, detail = "") {
+  if (!userId)
+    return;
+  if (stage === "idle") {
+    activeLivePhases.delete(userId);
+    send({ type: "turn_phase", phase: null }, userId);
+    return;
+  }
+  const phase = { chatId, stage, detail, startedAt: Date.now() };
+  activeLivePhases.set(userId, phase);
+  send({ type: "turn_phase", phase }, userId);
+}
+async function loadChatNotes(chatId, userId) {
+  if (!chatId || !storageApi()?.getJson)
+    return { ...DEFAULT_CHAT_NOTES };
+  try {
+    const stored = await storageApi().getJson(chatNotesPath(chatId), { fallback: {}, userId: userId ?? undefined });
+    return normalizeChatNotes(stored);
+  } catch {
+    return { ...DEFAULT_CHAT_NOTES };
+  }
+}
+async function saveChatNotes(chatId, patch, userId) {
+  const current = await loadChatNotes(chatId, userId);
+  const next = normalizeChatNotes({ ...current, ...patch, updatedAt: Date.now() });
+  await storageApi().setJson(chatNotesPath(chatId), next, { indent: 2, userId: userId ?? undefined });
+  return next;
 }
 function directorBusyKey(userId, chatId) {
   return `${userId || "user"}:${chatId || "no-chat"}`;
@@ -2717,6 +4096,31 @@ async function resolveCharacter(context, chatId, userId) {
     return null;
   }
 }
+async function resolveChatMemories(chatId, userId) {
+  if (!chatId || !permissionHas("chats"))
+    return null;
+  const api = chatsApi();
+  if (!api || typeof api.getMemories !== "function")
+    return null;
+  try {
+    const result = await api.getMemories(chatId, { userId: userId ?? undefined });
+    if (!result || result.enabled === false)
+      return null;
+    if (typeof result.formatted === "string" && result.formatted.trim()) {
+      return result.formatted.trim();
+    }
+    if (Array.isArray(result.chunks) && result.chunks.length > 0) {
+      const joined = result.chunks.map((chunk) => typeof chunk?.content === "string" ? chunk.content.trim() : "").filter(Boolean).join(`
+
+`);
+      return joined || null;
+    }
+    return null;
+  } catch (error) {
+    spindle.log.warn(`LumiWorld could not resolve long-term chat memories: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
 function decisionConnectionOption(profile) {
   return {
     id: profile.id,
@@ -2761,7 +4165,7 @@ async function prepareJev(settings, userId) {
     return unavailable("LumiWorld could not resolve the active Lumiverse user for the Decision call.");
   try {
     const selectedId = settings.jev.connectionId;
-    const profile = selectedId ? await api.getConnection(selectedId, { userId }) : (await api.listConnections({ userId })).find((profile) => profile.is_default);
+    const profile = selectedId ? await api.getConnection(selectedId, { userId }) : (await api.listConnections({ userId })).find((profile2) => profile2.is_default);
     if (!profile)
       return unavailable(selectedId ? "The selected Decision connection is unavailable. Choose another saved Decision connection." : "No default Decision connection is configured. Set one up in Lumiverse or select a saved connection.");
     if (!profile.has_api_key)
@@ -2795,7 +4199,7 @@ async function pushDecisionModels(connectionId, userId, requestId) {
     if (!id)
       return reply([], "No default Decision connection is configured.");
     const models = await api.getModels(id, { userId });
-    reply(models.map(({ id, label, protocol }) => ({ id, label, protocol })), null);
+    reply(models.map(({ id: id2, label, protocol }) => ({ id: id2, label, protocol })), null);
   } catch (error) {
     reply([], error instanceof Error ? error.message : String(error));
   }
@@ -2829,6 +4233,7 @@ async function runGatePhase(phase, options) {
   if (exceedsJevTokenBudget(projection.state, questions)) {
     return empty("The assembled Jev state exceeds the model's 32k token allowance.");
   }
+  const hostRemaining = options.deadlineAt != null ? Math.max(0, options.deadlineAt - Date.now() - 2000) : Number.POSITIVE_INFINITY;
   const outcome = await callJev({
     config: jevRun.config,
     state: projection.state,
@@ -2836,7 +4241,8 @@ async function runGatePhase(phase, options) {
     evaluate: jevRun.evaluate,
     userId: jevRun.userId ?? undefined,
     timeoutMs: settings.jev.timeoutMs,
-    budgetMs: jevPhaseBudgetMs(settings)
+    budgetMs: Math.min(jevPhaseBudgetMs(settings), hostRemaining),
+    signal: options.signal
   });
   if (!outcome.ok || !outcome.response) {
     return {
@@ -2931,21 +4337,54 @@ function sumNullable(left, right) {
     return left;
   return left + right;
 }
-async function prepareController(settings, messages, context, chatId, userId, generationType, preserveWorldInfo = true) {
+function combineDirectorNotesForJev(settings, chatNotes, identity) {
+  const parts = [];
+  const globalNotes = resolveIdentityMacros(settings.additionalNotes, identity).trim();
+  const perChat = resolveIdentityMacros(chatNotes.chatNotes, identity).trim();
+  const oneShot = resolveIdentityMacros(chatNotes.oneShotNote, identity).trim();
+  if (globalNotes)
+    parts.push(globalNotes);
+  if (perChat)
+    parts.push(`Chat notes: ${perChat}`);
+  if (oneShot)
+    parts.push(`One-shot next-turn guidance: ${oneShot}`);
+  return parts.length ? parts.join(`
+
+`) : null;
+}
+async function prepareController(settings, messages, context, chatId, userId, generationType, preserveWorldInfo = true, preloaded) {
+  const preserveMemories = preloaded?.preserveMemories ?? preserveWorldInfo;
+  const includeDirectorMemories = preserveMemories && settings.includeChatMemories;
+  const includeJevMemories = preserveMemories && settings.jev.enabled && settings.jev.includeChatMemories;
+  const shouldFetchMemories = (includeDirectorMemories || includeJevMemories) && preloaded?.chatMemories === undefined;
   const identityPromise = Promise.all([
     resolvePersona(context, userId),
-    resolveCharacter(context, chatId, userId)
+    resolveCharacter(context, chatId, userId),
+    shouldFetchMemories ? resolveChatMemories(chatId, userId) : Promise.resolve(preloaded?.chatMemories ?? null)
   ]);
-  const worldState = await loadWorldState(storageApi(), chatId ?? "", userId, settings.jev.enabled && settings.jev.worldStateEnabled);
-  const [persona, character] = await identityPromise;
+  const worldDoc = preloaded?.worldDoc ?? await loadWorldStateDocument(storageApi(), chatId ?? "", userId, settings.worldStateEnabled);
+  const chatNotes = preloaded?.chatNotes ?? await loadChatNotes(chatId, userId);
+  const worldState = resolveBaselineForGeneration(worldDoc, {
+    generationType,
+    excludeMessageId: extractExcludeMessageId(context)
+  });
+  const [persona, character, chatMemories] = await identityPromise;
+  const chatMemoriesLoaded = shouldFetchMemories || preloaded?.chatMemories !== undefined;
   const identity = makeIdentity(persona, character);
   const includesCharacter = settings.includeCharacter && !!character;
   const includesPersona = settings.includeUserPersona && !!persona;
   const jevIncludesCharacter = settings.jev.includeCharacter && !!character;
   const jevIncludesPersona = settings.jev.includeUserPersona && !!persona;
+  const worldStateText = projectWorldState(worldState);
+  const hasSpatialState = projectSpatialState(worldState) !== null;
+  const includeSceneStateInDirector = settings.worldStateEnabled && settings.injectWorldStateToDirector && (worldState.turn > 0 || hasSpatialState);
+  const rejectedSwipe = generationType === "swipe" || generationType === "regenerate" ? extractRejectedSwipe(context) : null;
+  const regenFeedback = generationType === "swipe" || generationType === "regenerate" ? extractRegenFeedback(context) : null;
   const contextMessages = [
     includesPersona && persona ? makeControllerContextMessage("User Persona", formatPersonaContext(persona, identity)) : null,
-    includesCharacter && character ? makeControllerContextMessage("Character", formatCharacterContext(character, identity)) : null
+    includesCharacter && character ? makeControllerContextMessage("Character", formatCharacterContext(character, identity)) : null,
+    includeSceneStateInDirector ? makeControllerContextMessage("Scene State", worldStateText) : null,
+    includeDirectorMemories && chatMemories ? makeControllerContextMessage("Chat Memories", chatMemories) : null
   ].filter((message) => !!message);
   const jevContextMessages = [
     jevIncludesPersona && persona ? makeControllerContextMessage("User Persona", formatPersonaContext(persona, identity)) : null,
@@ -2954,7 +4393,8 @@ async function prepareController(settings, messages, context, chatId, userId, ge
   const worldBooks = worldBooksApi();
   const includeDirectorWorldInfo = preserveWorldInfo && settings.includeWorldInfoEntries;
   const includeJevWorldInfo = preserveWorldInfo && settings.jev.enabled && settings.jev.includeWorldInfoEntries;
-  const worldInfoContext = await resolveWorldInfoContextMessages({
+  const worldInfoLoaded = Boolean(preloaded?.worldInfoContext || includeDirectorWorldInfo || includeJevWorldInfo);
+  const worldInfoContext = preloaded?.worldInfoContext ?? await resolveWorldInfoContextMessages({
     messages,
     settings: { ...settings, includeWorldInfoEntries: includeDirectorWorldInfo || includeJevWorldInfo },
     context,
@@ -2972,18 +4412,35 @@ async function prepareController(settings, messages, context, chatId, userId, ge
     chatId: chatId || "",
     connectionId: extractConnectionId(context),
     user: identity.userName || "User",
-    char: identity.characterName || "Character"
+    char: identity.characterName || "Character",
+    chatNotes: chatNotes.chatNotes,
+    oneShotNote: chatNotes.oneShotNote,
+    rejectedSwipe,
+    regenFeedback,
+    worldStateEnabled: settings.worldStateEnabled,
+    spatialTrackingEnabled: settings.spatialTrackingEnabled,
+    worldLocationMissing: settings.worldStateEnabled && !worldState.location
   });
   controllerMessages.splice(-1, 0, ...currentUserMessages);
   const latestPlayerAction = latestPlayerChatMessage(messages);
-  const worldStateText = projectWorldState(worldState);
   const jevHistory = selectChatHistoryMessagesForController(messages, settings.jev.historyMessageLimit);
+  const combinedJevNotes = combineDirectorNotesForJev(settings, chatNotes, identity);
   return {
     controllerMessages,
     currentUserMessages,
     promptSnapshot,
     contextMessages: [...contextMessages, ...includeDirectorWorldInfo ? worldInfoContext.messages : []],
+    worldDoc,
     worldState,
+    characterName: character?.name?.trim() || null,
+    identity,
+    chatNotes,
+    rejectedSwipe,
+    regenFeedback,
+    worldInfoContext,
+    worldInfoLoaded,
+    chatMemories,
+    chatMemoriesLoaded,
     worldInfoDiagnostics: worldInfoContext.diagnostics,
     turnContext: {
       hasHistory: jevHistory.length > 0,
@@ -2991,8 +4448,8 @@ async function prepareController(settings, messages, context, chatId, userId, ge
       hasPersona: includesPersona && jevIncludesPersona,
       hasWorldInfo: includeDirectorWorldInfo && includeJevWorldInfo && worldInfoContext.messages.length > 0,
       jevHasWorldInfo: includeJevWorldInfo && worldInfoContext.messages.length > 0,
-      hasDirectorNotes: !!settings.additionalNotes.trim(),
-      worldStateEnabled: settings.jev.worldStateEnabled,
+      hasDirectorNotes: Boolean(combinedJevNotes),
+      worldStateEnabled: settings.worldStateEnabled,
       generationType
     },
     stateContext: {
@@ -3004,31 +4461,47 @@ async function prepareController(settings, messages, context, chatId, userId, ge
       personaSummary: contextMessageSummary(jevContextMessages, "User Persona"),
       characterSummary: contextMessageSummary(jevContextMessages, "Character"),
       worldInfoSummary: includeJevWorldInfo ? summaryOfMessages(worldInfoContext.messages, 6000) : null,
-      directorNotes: resolveIdentityMacros(settings.additionalNotes, identity).trim() || null,
-      worldState: worldState.turn > 0 ? worldStateText : null
+      chatMemoriesSummary: includeJevMemories ? chatMemories : null,
+      directorNotes: combinedJevNotes,
+      rejectedSwipe,
+      regenFeedback,
+      worldState: worldState.turn > 0 || hasSpatialState ? worldStateText : null
     }
   };
 }
-function applyContextFilter(base, settings, messages, context, generationType, decision) {
-  if (!decision)
+function applyContextFilter(base, settings, messages, context, generationType, decision, compactHistory = false) {
+  if (!decision && !compactHistory)
     return base;
   const keepLabel = {
-    "User Persona": decision.keepPersona,
-    Character: decision.keepCharacter
+    "User Persona": decision ? decision.keepPersona : true,
+    Character: decision ? decision.keepCharacter : true,
+    "Scene State": true,
+    "Chat Memories": true
   };
   const contextMessages = base.contextMessages.filter((message) => {
     const label = typeof message[CONTROLLER_CONTEXT_LABEL_KEY] === "string" ? message[CONTROLLER_CONTEXT_LABEL_KEY] : "";
     if (label in keepLabel)
       return keepLabel[label];
-    return decision.keepWorldInfo;
+    return decision ? decision.keepWorldInfo : true;
   });
-  const history = decision.keepHistory ? selectChatHistoryMessagesForController(messages, settings.historyMessageLimit) : [];
+  const keepHistory = decision ? decision.keepHistory : true;
+  const effectiveHistoryLimit = compactHistory ? Math.min(settings.historyMessageLimit, COMPACTED_DIRECTOR_HISTORY_LIMIT) : settings.historyMessageLimit;
+  const history = keepHistory ? selectChatHistoryMessagesForController(messages, effectiveHistoryLimit) : [];
   const currentChars = base.currentUserMessages.reduce((sum, message) => sum + serializeContent(message.content).length, 0);
   const promptSnapshot = formatPromptForController([...contextMessages, ...history], Math.max(1000, settings.maxInputChars - currentChars));
   const controllerMessages = buildControllerMessages(settings, promptSnapshot, {
     generationType,
     chatId: base.stateContext.chatId,
-    connectionId: extractConnectionId(context)
+    connectionId: extractConnectionId(context),
+    user: base.identity.userName || "User",
+    char: base.identity.characterName || "Character",
+    chatNotes: base.chatNotes.chatNotes,
+    oneShotNote: base.chatNotes.oneShotNote,
+    rejectedSwipe: base.rejectedSwipe,
+    regenFeedback: base.regenFeedback,
+    worldStateEnabled: settings.worldStateEnabled,
+    spatialTrackingEnabled: settings.spatialTrackingEnabled,
+    worldLocationMissing: settings.worldStateEnabled && !base.worldState.location
   });
   controllerMessages.splice(-1, 0, ...base.currentUserMessages);
   return {
@@ -3037,19 +4510,22 @@ function applyContextFilter(base, settings, messages, context, generationType, d
     promptSnapshot,
     turnContext: {
       ...base.turnContext,
-      hasHistory: decision.keepHistory && base.turnContext.hasHistory,
-      hasCharacter: decision.keepCharacter && base.turnContext.hasCharacter,
-      hasPersona: decision.keepPersona && base.turnContext.hasPersona,
-      hasWorldInfo: decision.keepWorldInfo && base.turnContext.hasWorldInfo
+      hasHistory: keepHistory && base.turnContext.hasHistory,
+      hasCharacter: (decision ? decision.keepCharacter : true) && base.turnContext.hasCharacter,
+      hasPersona: (decision ? decision.keepPersona : true) && base.turnContext.hasPersona,
+      hasWorldInfo: (decision ? decision.keepWorldInfo : true) && base.turnContext.hasWorldInfo
     }
   };
 }
-async function buildState(userId) {
+async function buildState(userId, explicitChatId) {
   const settings = await loadSettings(userId);
-  const [connectionState, runs, decisionState] = await Promise.all([
+  const activeChatId = explicitChatId !== undefined ? explicitChatId : userId ? activeUserChats.get(userId) ?? null : null;
+  const [connectionState, runs, decisionState, worldDoc, chatNotes] = await Promise.all([
     listConnections(userId),
     loadRuns(userId, Number.MAX_SAFE_INTEGER),
-    listDecisionConnections(userId)
+    listDecisionConnections(userId),
+    activeChatId ? loadWorldStateDocument(storageApi(), activeChatId, userId, true) : Promise.resolve(null),
+    activeChatId ? loadChatNotes(activeChatId, userId) : Promise.resolve(null)
   ]);
   return {
     settings,
@@ -3060,11 +4536,16 @@ async function buildState(userId) {
     decisionConnections: decisionState.connections,
     decisionConnectionError: decisionState.error,
     decisionsAvailable: !!decisionsApi(),
-    activeGateCount: settings.jev.enabled ? Object.values(settings.jev.gatePolicy).filter((policy) => policy.enabled === true).length : 0
+    activeGateCount: settings.jev.enabled ? countEnabledGates(settings.jev) : 0,
+    activeChatId,
+    worldState: worldDoc ? worldDoc.state : null,
+    worldCheckpointCount: worldDoc ? worldDoc.checkpoints.length : 0,
+    chatNotes,
+    livePhase: userId ? activeLivePhases.get(userId) ?? null : null
   };
 }
-async function pushState(userId) {
-  send({ type: "state", state: await buildState(userId) }, userId ?? undefined);
+async function pushState(userId, explicitChatId) {
+  send({ type: "state", state: await buildState(userId, explicitChatId) }, userId ?? undefined);
 }
 function makeRunBase(status, startedAt, patch = {}) {
   return {
@@ -3083,17 +4564,29 @@ function runLogWorldInfoPatch(diagnostics) {
     worldInfoFetchError: diagnostics.fetchError
   };
 }
-async function callController(userId, settings, target, messages) {
+async function callController(userId, settings, target, messages, options = {}) {
   if (!userId) {
     throw new Error("LumiWorld could not resolve the active Lumiverse user for the controller call.");
+  }
+  if (options.signal?.aborted) {
+    throw new ControllerAbortedError;
   }
   const startedAt = Date.now();
   const controller = new AbortController;
   let timedOut = false;
+  let parentAborted = false;
+  const hostRemaining = options.deadlineAt != null ? Math.max(1000, options.deadlineAt - Date.now() - 1500) : settings.timeoutMs;
+  const effectiveTimeoutMs = Math.max(1000, Math.min(settings.timeoutMs, hostRemaining));
+  const onParentAbort = () => {
+    parentAborted = true;
+    controller.abort();
+  };
+  if (options.signal)
+    options.signal.addEventListener("abort", onParentAbort, { once: true });
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, settings.timeoutMs);
+  }, effectiveTimeoutMs);
   try {
     const response = await spindle.generate.raw({
       provider: target.provider,
@@ -3107,18 +4600,29 @@ async function callController(userId, settings, target, messages) {
       reasoning: { source: "off" },
       signal: controller.signal
     });
-    const directive = parseControllerDirectiveFromResponse(response);
-    if (!directive) {
+    const parsed = parseControllerOutputFromResponse(response);
+    if (!parsed.directive) {
       throw new EmptyControllerDirectiveError(response);
     }
-    return { directive, threadLabel: parseControllerThreadLabelFromResponse(response), durationMs: Date.now() - startedAt, responseJson: jsonText(response) };
+    return {
+      directive: parsed.directive,
+      threadLabel: parsed.threadLabel,
+      statePatch: parsed.statePatch,
+      durationMs: Date.now() - startedAt,
+      responseJson: jsonText(response)
+    };
   } catch (error) {
+    if (parentAborted || options.signal?.aborted) {
+      throw new ControllerAbortedError;
+    }
     if (timedOut || error instanceof Error && error.name === "AbortError") {
-      throw new ControllerTimeoutError(settings.timeoutMs);
+      throw new ControllerTimeoutError(effectiveTimeoutMs);
     }
     throw error;
   } finally {
     clearTimeout(timer);
+    if (options.signal)
+      options.signal.removeEventListener("abort", onParentAbort);
   }
 }
 async function resolveTurnTarget(settings, records, userId) {
@@ -3138,24 +4642,54 @@ async function resolveTurnTarget(settings, records, userId) {
   }
   return base.ok ? base : null;
 }
+function applyComputedGates(records, settings, diagnostics) {
+  const degradationEnabled = resolveGatePolicy(GATE_BY_ID.get("budget_degradation"), settings.jev).enabled;
+  const confidenceEnabled = resolveGatePolicy(GATE_BY_ID.get("confidence_escalation"), settings.jev).enabled;
+  const withDeg = withDegradationGate(records, diagnostics, degradationEnabled);
+  return withConfidenceGate(withDeg, settings.jev.minConfidence, confidenceEnabled);
+}
 async function handleInterceptor(messages, context) {
   if (extractDryRun(context))
     return messages;
   const chatId = extractChatId(context);
   const userId = resolveUserId(chatId, extractContextUserId(context));
-  const generationId = chatId && userId ? activeGenerationIds.get(generationChatKey(userId, chatId)) : undefined;
+  const contextGenId = extractGenerationId(context);
+  const trackedGenId = chatId && userId ? activeGenerationIds.get(generationChatKey(userId, chatId)) : undefined;
+  const generationId = contextGenId ?? trackedGenId;
+  if (contextGenId && userId && chatId && trackedGenId !== contextGenId) {
+    activeGenerationIds.set(generationChatKey(userId, chatId), contextGenId);
+  }
   const generationType = extractGenerationType(context);
+  const parentSignal = extractSignal(context);
+  const deadlineAt = extractDeadlineAt(context);
   const startedAt = Date.now();
   rememberChatUser(chatId, userId);
+  if (userId && chatId)
+    activeUserChats.set(userId, chatId);
   const settings = await loadSettings(userId);
+  const chatNotes = await loadChatNotes(chatId, userId);
+  const forcedByUser = chatNotes.forceNextTurn || Boolean(chatNotes.oneShotNote.trim());
+  const latestActionMsg = latestPlayerChatMessage(messages);
+  const latestPlayerActionText = latestActionMsg ? serializeContent(latestActionMsg.content).trim() || null : null;
+  const lastHistoryMsg = messages.filter((m) => m.__isChatHistory === true || typeof m.sourceMessageId === "string").at(-1);
+  const lastHistoryMsgId = typeof lastHistoryMsg?.sourceMessageId === "string" ? lastHistoryMsg.sourceMessageId : null;
+  if (userId && chatId && generationId && settings.worldStateEnabled && settings.spatialTrackingEnabled && settings.backgroundSpatialSync) {
+    generationSpatialContexts.set(generationCommitKey(userId, chatId, generationId), {
+      latestPlayerAction: latestPlayerActionText,
+      userName: "User",
+      characterName: "Character",
+      parentMessageId: lastHistoryMsgId
+    });
+  }
   if (!shouldInterceptGeneration(settings, generationType).intercept)
     return messages;
+  const hasMatchingActiveGen = Boolean(userId && chatId && generationId && activeGenerationIds.get(generationChatKey(userId, chatId)) === generationId);
   const turnTrace = {
     chatId,
     generationId: generationId ?? null,
     dryRun: false,
     settingsJson: jsonText(settings),
-    generationOutcome: userId && chatId && generationId && activeGenerationIds.get(generationChatKey(userId, chatId)) === generationId ? "pending" : "unknown",
+    generationOutcome: hasMatchingActiveGen ? "pending" : "unknown",
     generationError: null,
     messageId: null,
     finalReply: null,
@@ -3171,6 +4705,30 @@ async function handleInterceptor(messages, context) {
     finalDirective: null,
     initialResponseJson: null
   };
+  if (settings.cadenceEveryNTurns > 1 && !forcedByUser && chatNotes.turnsSinceDirector + 1 < settings.cadenceEveryNTurns) {
+    if (chatId && userId && hasMatchingActiveGen && generationId) {
+      pendingCommits.set(generationCommitKey(userId, chatId, generationId), {
+        userId,
+        chatId,
+        doc: null,
+        nextState: null,
+        parentMessageId: null,
+        consumeOneShot: false,
+        consumeForce: false,
+        resetCadence: false,
+        incrementCadence: true
+      });
+    } else if (chatId) {
+      saveChatNotes(chatId, { turnsSinceDirector: chatNotes.turnsSinceDirector + 1 }, userId).catch(() => {});
+    }
+    await recordTurnRun(makeRunBase("skipped", startedAt, {
+      channel: "director",
+      generationType,
+      error: `Cadence skipped (${chatNotes.turnsSinceDirector + 1}/${settings.cadenceEveryNTurns} turns).`,
+      trace: turnTrace
+    }), userId, settings);
+    return messages;
+  }
   if (!permissionHas("generation")) {
     await recordTurnRun(makeRunBase("skipped", startedAt, {
       channel: "director",
@@ -3192,6 +4750,7 @@ async function handleInterceptor(messages, context) {
   }
   let target = null;
   let worldState = defaultWorldState();
+  let worldDoc = defaultWorldStateDocument();
   let worldInfoDiagnostics = {
     activatedEntryCount: 0,
     fetchedEntryCount: 0,
@@ -3203,12 +4762,24 @@ async function handleInterceptor(messages, context) {
   let gateRecords = [];
   let verifyRecords = [];
   try {
+    if (parentSignal?.aborted)
+      throw new ControllerAbortedError;
     const jevRun = await prepareJev(settings, userId);
-    prepared = await prepareController(settings, messages, context, chatId, userId, generationType, jevRun.enabled && settings.jev.includeWorldInfoEntries);
+    prepared = await prepareController(settings, messages, context, chatId, userId, generationType, jevRun.enabled && settings.jev.includeWorldInfoEntries, { chatNotes, preserveMemories: jevRun.enabled && settings.jev.includeChatMemories });
+    worldDoc = prepared.worldDoc;
     worldState = prepared.worldState;
+    if (userId && chatId && generationId && settings.worldStateEnabled && settings.spatialTrackingEnabled && settings.backgroundSpatialSync) {
+      generationSpatialContexts.set(generationCommitKey(userId, chatId, generationId), {
+        latestPlayerAction: prepared.stateContext.latestPlayerAction ?? latestPlayerActionText,
+        userName: prepared.identity.userName || "User",
+        characterName: prepared.identity.characterName || "Character",
+        parentMessageId: lastHistoryMsgId
+      });
+    }
     turnTrace.worldStateBeforeJson = jsonText(worldState);
     worldInfoDiagnostics = prepared.worldInfoDiagnostics;
     if (jevRun.enabled) {
+      emitTurnPhase(userId, chatId, "gating", "Evaluating Jev gates\u2026");
       jevDiagnostics.used = true;
       jevDiagnostics.model = settings.jev.model.trim() || jevRun.connection?.model || null;
       jevDiagnostics.provider = jevRun.connection?.provider ?? null;
@@ -3218,14 +4789,18 @@ async function handleInterceptor(messages, context) {
         stateContext: prepared.stateContext,
         worldStateContext: worldState.turn > 0 ? projectWorldState(worldState) : null,
         turnContext: prepared.turnContext,
-        diagnostics: jevDiagnostics
+        diagnostics: jevDiagnostics,
+        signal: parentSignal,
+        deadlineAt
       });
+      if (parentSignal?.aborted)
+        throw new ControllerAbortedError;
       Object.assign(jevDiagnostics, mergeJevDiagnostics(jevDiagnostics, phase, "before_director"));
       gateRecords = phase.records;
       const decision = shouldRunDirector(gateRecords);
-      if (!decision.run) {
+      if (!decision.run && !forcedByUser) {
         const skipped = { ...jevDiagnostics, status: "skipped", used: true };
-        const records = withConfidenceGate(withDegradationGate(gateRecords, { status: "ok", error: null }), settings.jev.minConfidence);
+        const records = applyComputedGates(gateRecords, settings, { status: "ok", error: null });
         await recordTurnRun(makeRunBase("skipped", startedAt, {
           channel: "director",
           generationType,
@@ -3249,12 +4824,21 @@ async function handleInterceptor(messages, context) {
       keepWorldInfo: proposedFilter.keepWorldInfo || settings.includeWorldInfoEntries && !settings.jev.includeWorldInfoEntries
     };
     const keepWorldInfo = settings.includeWorldInfoEntries && (!filterDecision || filterDecision.keepWorldInfo);
-    if (keepWorldInfo && !(jevRun.enabled && settings.jev.includeWorldInfoEntries)) {
-      const withWorldInfo = await prepareController(settings, messages, context, chatId, userId, generationType, true);
-      worldInfoDiagnostics = withWorldInfo.worldInfoDiagnostics;
-      prepared = withWorldInfo;
+    const needsWorldInfoFetch = keepWorldInfo && !prepared.worldInfoLoaded;
+    const needsMemoriesFetch = settings.includeChatMemories && !prepared.chatMemoriesLoaded;
+    if (needsWorldInfoFetch || needsMemoriesFetch) {
+      const withDeferredContext = await prepareController(settings, messages, context, chatId, userId, generationType, keepWorldInfo || jevRun.enabled && settings.jev.includeWorldInfoEntries, {
+        worldDoc,
+        chatNotes,
+        preserveMemories: settings.includeChatMemories || jevRun.enabled && settings.jev.includeChatMemories,
+        chatMemories: prepared.chatMemoriesLoaded ? prepared.chatMemories : undefined,
+        worldInfoContext: prepared.worldInfoLoaded ? prepared.worldInfoContext : undefined
+      });
+      worldInfoDiagnostics = withDeferredContext.worldInfoDiagnostics;
+      prepared = withDeferredContext;
     }
-    prepared = applyContextFilter(prepared, settings, messages, context, generationType, filterDecision);
+    const compactHistory = wantsContextCompaction(gateRecords);
+    prepared = applyContextFilter(prepared, settings, messages, context, generationType, filterDecision, compactHistory);
     const gateGuidance = directorGuidanceFromGates(gateRecords);
     if (gateGuidance)
       prepared.controllerMessages.splice(1, 0, { role: "system", content: gateGuidance });
@@ -3272,13 +4856,16 @@ async function handleInterceptor(messages, context) {
       }), userId, settings);
       return messages;
     }
-    const first = await callController(userId, settings, target, prepared.controllerMessages);
+    emitTurnPhase(userId, chatId, "directing", `Drafting note (${target.model})\u2026`);
+    const first = await callController(userId, settings, target, prepared.controllerMessages, { signal: parentSignal, deadlineAt });
     let directive = first.directive;
     let threadLabel = first.threadLabel;
+    let statePatch = first.statePatch;
     let withheldReason = null;
     turnTrace.initialDirective = directive;
     turnTrace.initialResponseJson = first.responseJson;
     if (jevRun.enabled) {
+      emitTurnPhase(userId, chatId, "verifying", "Verifying Director note\u2026");
       const phase = await runGatePhase("verify", {
         jevRun,
         settings,
@@ -3286,8 +4873,12 @@ async function handleInterceptor(messages, context) {
         worldStateContext: projectWorldState(worldState),
         turnContext: prepared.turnContext,
         directive,
-        diagnostics: jevDiagnostics
+        diagnostics: jevDiagnostics,
+        signal: parentSignal,
+        deadlineAt
       });
+      if (parentSignal?.aborted)
+        throw new ControllerAbortedError;
       Object.assign(jevDiagnostics, mergeJevDiagnostics(jevDiagnostics, phase, "verify_draft"));
       verifyRecords = phase.records;
       let assessment = assessVerification(verifyRecords, phase.error);
@@ -3296,7 +4887,8 @@ async function handleInterceptor(messages, context) {
       if (assessment.withhold)
         withheldReason = assessment.reason ?? "A verification fallback withheld the Director note.";
       if (assessment.repair) {
-        const repaired = await regenerateDirective(userId, settings, target, prepared, directive, assessment.repair, verifyRecords);
+        emitTurnPhase(userId, chatId, "repairing", `Repairing note (${assessment.repair.action})\u2026`);
+        const repaired = await regenerateDirective(userId, settings, target, prepared, directive, assessment.repair, verifyRecords, { signal: parentSignal, deadlineAt });
         jevDiagnostics.revision = {
           action: assessment.repair.action,
           reason: assessment.repair.reason,
@@ -3312,7 +4904,9 @@ async function handleInterceptor(messages, context) {
         };
         if (repaired.directive) {
           directive = repaired.directive;
-          threadLabel = repaired.threadLabel;
+          threadLabel = repaired.threadLabel ?? threadLabel;
+          statePatch = repaired.statePatch ?? statePatch;
+          emitTurnPhase(userId, chatId, "verifying", "Rechecking repaired note\u2026");
           const recheck = await runGatePhase("verify", {
             jevRun,
             settings,
@@ -3320,8 +4914,12 @@ async function handleInterceptor(messages, context) {
             worldStateContext: projectWorldState(worldState),
             turnContext: prepared.turnContext,
             directive,
-            diagnostics: jevDiagnostics
+            diagnostics: jevDiagnostics,
+            signal: parentSignal,
+            deadlineAt
           });
+          if (parentSignal?.aborted)
+            throw new ControllerAbortedError;
           Object.assign(jevDiagnostics, mergeJevDiagnostics(jevDiagnostics, recheck, "verify_revision"));
           verifyRecords = recheck.records;
           assessment = assessVerification(verifyRecords, recheck.error);
@@ -3344,7 +4942,7 @@ async function handleInterceptor(messages, context) {
     if (withheldReason) {
       turnTrace.directiveDisposition = "withheld";
       turnTrace.finalDirective = null;
-      const allRecords = withConfidenceGate(withDegradationGate(jevDiagnostics.phases.flatMap((phase) => phase.gates), { status: jevDiagnostics.status, error: jevDiagnostics.error }), settings.jev.minConfidence);
+      const allRecords2 = applyComputedGates(jevDiagnostics.phases.flatMap((phase) => phase.gates), settings, { status: jevDiagnostics.status, error: jevDiagnostics.error });
       await recordTurnRun(makeRunBase("skipped", startedAt, {
         channel: "director",
         generationType,
@@ -3354,27 +4952,57 @@ async function handleInterceptor(messages, context) {
         model: target.model,
         error: `Director note withheld: ${withheldReason}`,
         ...runLogWorldInfoPatch(worldInfoDiagnostics),
-        jev: { ...jevDiagnostics, gates: allRecords, gateCount: allRecords.length },
+        jev: { ...jevDiagnostics, gates: allRecords2, gateCount: allRecords2.length },
         trace: turnTrace
       }), userId, settings);
       return messages;
     }
-    if (settings.jev.enabled && settings.jev.worldStateEnabled && turnTrace.verificationVerdict === "clean" && chatId) {
-      const committed = commitWorldState(worldState, verifyRecords, threadLabel);
-      worldState = committed;
-      turnTrace.worldStateAfterJson = jsonText(committed);
-      if (userId && generationId && activeGenerationIds.get(generationChatKey(userId, chatId)) === generationId) {
-        pendingCommits.set(generationCommitKey(userId, chatId, generationId), { userId, chatId, state: committed });
-        turnTrace.worldStateOutcome = "pending";
-      } else {
+    const effectiveStatePatch = statePatch && !settings.spatialTrackingEnabled ? (() => {
+      const { space: _dropped, ...rest } = statePatch;
+      return Object.keys(rest).length ? rest : null;
+    })() : statePatch;
+    const hasDirectorWorldUpdate = Boolean(effectiveStatePatch || threadLabel);
+    const jevVerifiedClean = !jevRun.enabled || turnTrace.verificationVerdict === "clean";
+    const canCommitWorldState = Boolean(settings.worldStateEnabled && chatId && (hasDirectorWorldUpdate || jevVerifiedClean));
+    const shouldUpdateNotes = Boolean(chatId && (chatNotes.oneShotNote.trim() || chatNotes.forceNextTurn || chatNotes.turnsSinceDirector > 0));
+    let committedState = null;
+    if (canCommitWorldState) {
+      committedState = commitWorldState(worldState, jevVerifiedClean ? verifyRecords : [], threadLabel, {
+        gateRecords: jevVerifiedClean ? gateRecords : [],
+        directorPatch: effectiveStatePatch,
+        activeCharacterName: prepared.characterName,
+        jevUsed: jevRun.enabled && jevVerifiedClean
+      });
+      worldState = committedState;
+      turnTrace.worldStateAfterJson = jsonText(committedState);
+    }
+    if (canCommitWorldState || shouldUpdateNotes) {
+      if (userId && chatId && generationId && activeGenerationIds.get(generationChatKey(userId, chatId)) === generationId) {
+        pendingCommits.set(generationCommitKey(userId, chatId, generationId), {
+          userId,
+          chatId,
+          doc: canCommitWorldState ? worldDoc : null,
+          nextState: committedState,
+          parentMessageId: lastHistoryMsgId,
+          consumeOneShot: Boolean(chatNotes.oneShotNote.trim()),
+          consumeForce: chatNotes.forceNextTurn,
+          resetCadence: chatNotes.turnsSinceDirector > 0,
+          incrementCadence: false
+        });
+        if (canCommitWorldState)
+          turnTrace.worldStateOutcome = "pending";
+      } else if (canCommitWorldState) {
         spindle.log.warn("LumiWorld skipped a scene-state commit because its generation could not be matched.");
         turnTrace.worldStateOutcome = "discarded";
       }
     }
-    const allRecords = withConfidenceGate(withDegradationGate(jevDiagnostics.phases.flatMap((phase) => phase.gates), { status: jevDiagnostics.status, error: jevDiagnostics.error }), settings.jev.minConfidence);
+    const allRecords = applyComputedGates(jevDiagnostics.phases.flatMap((phase) => phase.gates), settings, { status: jevDiagnostics.status, error: jevDiagnostics.error });
     turnTrace.finalDirective = directive;
     turnTrace.directiveDisposition = "injected";
-    const injected = { role: "system", content: buildInjectedDirective(directive) };
+    const spatialSnapshot = committedState ?? (settings.worldStateEnabled && settings.spatialTrackingEnabled && effectiveStatePatch?.space ? applyWorldStatePatch(worldState, { spatialPatch: effectiveStatePatch.space }, worldState.turn) : worldState);
+    const spatialBlock = settings.worldStateEnabled && settings.spatialTrackingEnabled && settings.injectSpatialInDirectorBlock ? projectSpatialState(spatialSnapshot) : null;
+    const injected = { role: settings.injectionRole, content: buildInjectedDirective(directive, spatialBlock) };
+    const { messages: nextMessages, insertedIndex } = insertInjectedDirective(messages, injected, settings);
     await recordTurnRun(makeRunBase("success", startedAt, {
       channel: "director",
       generationType,
@@ -3383,22 +5011,22 @@ async function handleInterceptor(messages, context) {
       connectionName: target.connectionName,
       model: target.model,
       directivePreview: makeDirectivePreview(directive),
+      injectionPosition: settings.injectionPosition,
+      injectionIndex: insertedIndex,
       ...runLogWorldInfoPatch(worldInfoDiagnostics),
       jev: settings.jev.enabled || jevDiagnostics.used ? { ...jevDiagnostics, gates: allRecords, gateCount: allRecords.length } : null,
       trace: turnTrace
     }), userId, settings);
-    return { messages: [injected, ...messages], breakdown: [{ messageIndex: 0, name: BREAKDOWN_NAME }] };
+    return { messages: nextMessages, breakdown: [{ messageIndex: insertedIndex, name: BREAKDOWN_NAME }] };
   } catch (error) {
+    const isAborted = error instanceof ControllerAbortedError || parentSignal?.aborted === true;
     const isTimeout = error instanceof ControllerTimeoutError;
     const isEmptyDirective = error instanceof EmptyControllerDirectiveError;
     const message = error instanceof Error ? error.message : String(error);
     if (error instanceof EmptyControllerDirectiveError)
       turnTrace.initialResponseJson = error.responseJson;
-    const recordedGates = jevDiagnostics.used ? withConfidenceGate(withDegradationGate(jevDiagnostics.phases.flatMap((phase) => phase.gates), {
-      status: jevDiagnostics.status,
-      error: jevDiagnostics.error
-    }), settings.jev.minConfidence) : [];
-    await recordTurnRun(makeRunBase(isTimeout ? "timeout" : isEmptyDirective ? "skipped" : "error", startedAt, {
+    const recordedGates = jevDiagnostics.used ? applyComputedGates(jevDiagnostics.phases.flatMap((phase) => phase.gates), settings, { status: jevDiagnostics.status, error: jevDiagnostics.error }) : [];
+    await recordTurnRun(makeRunBase(isTimeout ? "timeout" : isEmptyDirective || isAborted ? "skipped" : "error", startedAt, {
       channel: "director",
       generationType,
       connectionId: target?.connectionId ?? settings.connectionId,
@@ -3409,14 +5037,16 @@ async function handleInterceptor(messages, context) {
       jev: jevDiagnostics.used ? { ...jevDiagnostics, gates: recordedGates, gateCount: recordedGates.length } : null,
       trace: turnTrace
     }), userId, settings);
-    spindle.log.warn(`LumiWorld interceptor skipped injection: ${message}`);
+    if (!isAborted)
+      spindle.log.warn(`LumiWorld interceptor skipped injection: ${message}`);
     return messages;
   } finally {
+    emitTurnPhase(userId, chatId, "idle");
     directorBusy.release(busyKey);
   }
 }
-async function regenerateDirective(userId, settings, target, prepared, originalDirective, repair, records) {
-  const violated = records.filter((record) => ["player_agency", "continuity_guard", "duplicate_suppression", "intensity_boundary", "director_verification"].includes(record.gateId) && (record.usedFallback || ["violation", "repeats", "near_duplicate", "out_of_range", true].includes(record.value))).map((record) => record.usedFallback ? `- ${record.label}: inconclusive; Jev could not confirm this check${record.confidence != null ? ` (confidence ${record.confidence.toFixed(2)})` : ""}` : `- ${record.label}: ${String(record.value)}`).join(`
+async function regenerateDirective(userId, settings, target, prepared, originalDirective, repair, records, options = {}) {
+  const violated = records.filter((record) => ["player_agency", "user_intent_arbitration", "continuity_guard", "duplicate_suppression", "intensity_boundary", "director_verification"].includes(record.gateId) && (record.usedFallback || ["violation", "repeats", "near_duplicate", "out_of_range", "follows_world", true].includes(record.value))).map((record) => record.usedFallback ? `- ${record.label}: inconclusive; Jev could not confirm this check${record.confidence != null ? ` (confidence ${record.confidence.toFixed(2)})` : ""}` : `- ${record.label}: ${String(record.value)}`).join(`
 `);
   const repairMessages = [
     ...prepared.controllerMessages,
@@ -3441,14 +5071,23 @@ ${violated}` : "",
   const promptJson = jsonText(repairMessages);
   const startedAt = Date.now();
   try {
-    const repaired = await callController(userId, settings, target, repairMessages);
-    return { directive: repaired.directive, threadLabel: repaired.threadLabel, durationMs: repaired.durationMs, error: null, promptJson, responseJson: repaired.responseJson };
+    const repaired = await callController(userId, settings, target, repairMessages, options);
+    return {
+      directive: repaired.directive,
+      threadLabel: repaired.threadLabel,
+      statePatch: repaired.statePatch,
+      durationMs: repaired.durationMs,
+      error: null,
+      promptJson,
+      responseJson: repaired.responseJson
+    };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     spindle.log.warn(`LumiWorld repair attempt failed: ${message}`);
     return {
       directive: null,
       threadLabel: null,
+      statePatch: null,
       durationMs: Date.now() - startedAt,
       error: message,
       promptJson,
@@ -3574,99 +5213,435 @@ spindle.on?.("DECISION_CONNECTION_CHANGED", (_payload, eventUserId) => {
 spindle.on?.("GENERATION_STARTED", (payload, eventUserId) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
-  if (!chatId || !generationId || !eventUserId)
+  const userId = resolveUserId(chatId, eventUserId);
+  if (!chatId || !generationId || !userId)
     return;
-  const chatKey = generationChatKey(eventUserId, chatId);
+  const chatKey = generationChatKey(userId, chatId);
   const previous = activeGenerationIds.get(chatKey);
   if (previous && previous !== generationId) {
-    const previousKey = generationCommitKey(eventUserId, chatId, previous);
-    const hadPendingState = pendingCommits.delete(previousKey);
+    const previousKey = generationCommitKey(userId, chatId, previous);
+    const hadPendingState = Boolean(pendingCommits.get(previousKey)?.nextState);
+    pendingCommits.delete(previousKey);
+    generationSpatialContexts.delete(previousKey);
     const previousRunId = generationRunIds.get(previousKey);
     generationRunIds.delete(previousKey);
     if (previousRunId)
-      patchRunTrace(eventUserId, previousRunId, {
+      patchRunTrace(userId, previousRunId, {
         generationOutcome: "superseded",
         worldStateOutcome: hadPendingState ? "discarded" : "not_used"
       });
   }
   activeGenerationIds.set(chatKey, generationId);
+  activeUserChats.set(userId, chatId);
 });
+async function runBackgroundSpatialSync(options) {
+  const { userId, chatId, generationId, messageId, swipeId, assistantReply, spatialContext } = options;
+  if (!permissionHas("generation"))
+    return;
+  const settings = await loadSettings(userId);
+  if (!settings.worldStateEnabled || !settings.spatialTrackingEnabled || !settings.backgroundSpatialSync)
+    return;
+  const connection = await getConnection(settings.connectionId, userId);
+  const target = resolveControllerTarget(settings, connection);
+  if (!target.ok)
+    return;
+  const lockKey = directorBusyKey(userId, chatId);
+  if (!spatialSyncBusy.acquire(lockKey))
+    return;
+  const controller = new AbortController;
+  const timer = setTimeout(() => controller.abort(), BACKGROUND_SPATIAL_SYNC_TIMEOUT_MS);
+  try {
+    const beforeDoc = await loadWorldStateDocument(storageApi(), chatId, userId, true);
+    const messages = buildBackgroundSpatialSyncMessages({
+      previousSpatialSummary: projectSpatialState(beforeDoc.state),
+      location: beforeDoc.state.location,
+      latestPlayerAction: spatialContext?.latestPlayerAction ?? null,
+      assistantReply,
+      userName: spatialContext?.userName || "User",
+      characterName: spatialContext?.characterName || "Character"
+    });
+    const response = await spindle.generate.raw({
+      provider: target.provider,
+      model: target.model,
+      connection_id: target.connectionId,
+      userId,
+      messages,
+      parameters: { temperature: 0.1 },
+      reasoning: { source: "off" },
+      signal: controller.signal
+    });
+    const activeGen = activeGenerationIds.get(generationChatKey(userId, chatId));
+    if (activeGen && activeGen !== generationId)
+      return;
+    const spatialPatch = parseSpatialPatchFromResponse(response);
+    if (!spatialPatch)
+      return;
+    const latestDoc = await loadWorldStateDocument(storageApi(), chatId, userId, true);
+    const nextSpace = applySpatialPatch(latestDoc.state.space, spatialPatch, latestDoc.state.turn, Boolean(latestDoc.state.lockedFields.space));
+    const nextState = { ...latestDoc.state, space: nextSpace, updatedAt: Date.now() };
+    const updatedDoc = messageId ? recordWorldStateCheckpoint(latestDoc, {
+      messageId,
+      swipeId,
+      parentMessageId: spatialContext?.parentMessageId ?? null,
+      state: nextState,
+      committedAt: Date.now()
+    }) : { ...latestDoc, state: nextState };
+    await saveWorldStateDocument(storageApi(), chatId, updatedDoc, userId);
+    send({
+      type: "world_state_updated",
+      chatId,
+      worldState: updatedDoc.state,
+      checkpointCount: updatedDoc.checkpoints.length
+    }, userId);
+  } catch (error) {
+    spindle.log.warn(`LumiWorld background spatial sync skipped: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    clearTimeout(timer);
+    spatialSyncBusy.release(lockKey);
+  }
+}
 spindle.on?.("GENERATION_ENDED", (payload, eventUserId) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
-  if (!chatId || !generationId || !eventUserId)
+  const userId = resolveUserId(chatId, eventUserId);
+  if (!chatId || !generationId || !userId)
     return;
-  const chatKey = generationChatKey(eventUserId, chatId);
+  const chatKey = generationChatKey(userId, chatId);
   if (activeGenerationIds.get(chatKey) === generationId)
     activeGenerationIds.delete(chatKey);
-  const commitKey = generationCommitKey(eventUserId, chatId, generationId);
+  const commitKey = generationCommitKey(userId, chatId, generationId);
   const pending = pendingCommits.get(commitKey);
   pendingCommits.delete(commitKey);
+  const spatialContext = generationSpatialContexts.get(commitKey) ?? null;
+  generationSpatialContexts.delete(commitKey);
   const runId = generationRunIds.get(commitKey);
   generationRunIds.delete(commitKey);
   const event = payload;
   const failed = !!event.error;
+  const replyText = typeof event.content === "string" ? event.content : null;
+  const messageId = typeof event.messageId === "string" && event.messageId.trim() ? event.messageId.trim() : null;
+  const swipeId = Number.isFinite(Number(event.swipeId ?? event.swipe_id)) ? Math.max(0, Math.floor(Number(event.swipeId ?? event.swipe_id))) : 0;
+  const hasWorldCommit = Boolean(pending?.nextState && pending?.doc);
   const patch = {
     generationOutcome: failed ? "failed" : "completed",
     generationError: failed ? String(event.error) : null,
-    finalReply: typeof event.content === "string" ? event.content : null,
-    messageId: typeof event.messageId === "string" ? event.messageId : null,
-    worldStateOutcome: pending ? failed ? "discarded" : "saved" : "not_used"
+    finalReply: replyText,
+    messageId,
+    worldStateOutcome: hasWorldCommit ? failed ? "discarded" : "saved" : "not_used"
   };
-  if (failed || !pending) {
+  if (failed) {
     if (runId)
-      patchRunTrace(eventUserId, runId, patch);
+      patchRunTrace(userId, runId, patch);
     return;
   }
-  saveWorldState(storageApi(), pending.chatId, pending.state, pending.userId).then(() => {
+  const triggerBackgroundSync = () => {
+    if (replyText && replyText.trim()) {
+      runBackgroundSpatialSync({
+        userId,
+        chatId,
+        generationId,
+        messageId,
+        swipeId,
+        assistantReply: replyText,
+        spatialContext
+      });
+    }
+  };
+  if (!pending) {
     if (runId)
-      return patchRunTrace(eventUserId, runId, patch);
-  }).catch((error) => {
-    spindle.log.warn(`LumiWorld could not save scene state: ${error instanceof Error ? error.message : String(error)}`);
+      patchRunTrace(userId, runId, patch);
+    triggerBackgroundSync();
+    return;
+  }
+  const tasks = [];
+  if (hasWorldCommit && pending.doc && pending.nextState) {
+    const updatedDoc = messageId ? recordWorldStateCheckpoint(pending.doc, {
+      messageId,
+      swipeId,
+      parentMessageId: pending.parentMessageId,
+      state: pending.nextState,
+      committedAt: Date.now()
+    }) : { ...pending.doc, state: pending.nextState };
+    tasks.push(saveWorldStateDocument(storageApi(), pending.chatId, updatedDoc, pending.userId).then(() => {
+      send({
+        type: "world_state_updated",
+        chatId: pending.chatId,
+        worldState: updatedDoc.state,
+        checkpointCount: updatedDoc.checkpoints.length
+      }, pending.userId);
+    }));
+  }
+  if (pending.consumeOneShot || pending.consumeForce || pending.resetCadence || pending.incrementCadence) {
+    tasks.push(loadChatNotes(pending.chatId, pending.userId).then(async (notes) => {
+      const notePatch = {};
+      if (pending.consumeOneShot)
+        notePatch.oneShotNote = "";
+      if (pending.consumeForce)
+        notePatch.forceNextTurn = false;
+      if (pending.resetCadence)
+        notePatch.turnsSinceDirector = 0;
+      else if (pending.incrementCadence)
+        notePatch.turnsSinceDirector = notes.turnsSinceDirector + 1;
+      const saved = await saveChatNotes(pending.chatId, notePatch, pending.userId);
+      send({ type: "chat_notes_updated", chatId: pending.chatId, chatNotes: saved }, pending.userId);
+    }));
+  }
+  Promise.all(tasks).then(() => {
     if (runId)
-      patchRunTrace(eventUserId, runId, { ...patch, worldStateOutcome: "save_failed" });
+      return patchRunTrace(userId, runId, patch);
+  }).then(() => triggerBackgroundSync()).catch((error) => {
+    spindle.log.warn(`LumiWorld could not commit post-generation state: ${error instanceof Error ? error.message : String(error)}`);
+    if (runId)
+      patchRunTrace(userId, runId, { ...patch, worldStateOutcome: hasWorldCommit ? "save_failed" : "not_used" });
   });
 });
 spindle.on?.("GENERATION_STOPPED", (payload, eventUserId) => {
   const chatId = extractChatId(payload);
   const generationId = extractGenerationId(payload);
-  if (!chatId || !generationId || !eventUserId)
+  const userId = resolveUserId(chatId, eventUserId);
+  if (!chatId || !generationId || !userId)
     return;
-  const chatKey = generationChatKey(eventUserId, chatId);
+  const chatKey = generationChatKey(userId, chatId);
   if (activeGenerationIds.get(chatKey) === generationId)
     activeGenerationIds.delete(chatKey);
-  const commitKey = generationCommitKey(eventUserId, chatId, generationId);
-  const hadPendingState = pendingCommits.delete(commitKey);
+  const commitKey = generationCommitKey(userId, chatId, generationId);
+  const pending = pendingCommits.get(commitKey);
+  const hadPendingState = Boolean(pending?.nextState);
+  pendingCommits.delete(commitKey);
+  generationSpatialContexts.delete(commitKey);
   const runId = generationRunIds.get(commitKey);
   generationRunIds.delete(commitKey);
   if (runId)
-    patchRunTrace(eventUserId, runId, {
+    patchRunTrace(userId, runId, {
       generationOutcome: "stopped",
       finalReply: typeof payload.content === "string" ? payload.content : null,
       worldStateOutcome: hadPendingState ? "discarded" : "not_used"
     });
 });
+spindle.on?.("MESSAGE_SWIPED", (payload, eventUserId) => {
+  const userId = eventUserId || lastFrontendUserId;
+  const chatId = extractChatId(payload);
+  if (!userId || !chatId || !payload || typeof payload !== "object")
+    return;
+  const event = payload;
+  const messageId = typeof event.message?.id === "string" ? event.message.id.trim() : "";
+  const action = event.action;
+  if (!messageId || !action || !["added", "updated", "deleted", "navigated"].includes(action))
+    return;
+  const swipeId = Number.isFinite(Number(event.swipeId)) ? Math.max(0, Math.floor(Number(event.swipeId))) : 0;
+  const activeSwipeId = Number.isFinite(Number(event.message?.swipe_id)) ? Math.max(0, Math.floor(Number(event.message?.swipe_id))) : swipeId;
+  loadWorldStateDocument(storageApi(), chatId, userId, true).then(async (doc) => {
+    const synced = syncWorldStateForSwipe(doc, messageId, swipeId, action, activeSwipeId);
+    if (synced === doc)
+      return;
+    await saveWorldStateDocument(storageApi(), chatId, synced, userId);
+    send({
+      type: "world_state_updated",
+      chatId,
+      worldState: synced.state,
+      checkpointCount: synced.checkpoints.length
+    }, userId);
+  }).catch(() => {});
+});
+spindle.on?.("MESSAGE_DELETED", (payload, eventUserId) => {
+  const userId = eventUserId || lastFrontendUserId;
+  const chatId = extractChatId(payload);
+  if (!userId || !chatId || !payload || typeof payload !== "object")
+    return;
+  const obj = payload;
+  const ids = [];
+  for (const key of ["messageId", "message_id"]) {
+    if (typeof obj[key] === "string" && obj[key].trim())
+      ids.push(obj[key].trim());
+  }
+  if (obj.message && typeof obj.message === "object" && typeof obj.message.id === "string") {
+    ids.push(String(obj.message.id).trim());
+  }
+  for (const key of ["messageIds", "message_ids"]) {
+    if (Array.isArray(obj[key])) {
+      for (const id of obj[key]) {
+        if (typeof id === "string" && id.trim())
+          ids.push(id.trim());
+      }
+    }
+  }
+  if (ids.length === 0)
+    return;
+  loadWorldStateDocument(storageApi(), chatId, userId, true).then(async (doc) => {
+    const rolled = rollbackWorldStateForDeletedMessages(doc, ids);
+    if (rolled === doc)
+      return;
+    await saveWorldStateDocument(storageApi(), chatId, rolled, userId);
+    send({
+      type: "world_state_updated",
+      chatId,
+      worldState: rolled.state,
+      checkpointCount: rolled.checkpoints.length
+    }, userId);
+  }).catch(() => {});
+});
+spindle.on?.("CHAT_FORKED", (payload, eventUserId) => {
+  const userId = eventUserId || lastFrontendUserId;
+  if (!userId || !payload || typeof payload !== "object")
+    return;
+  const obj = payload;
+  const sourceChatId = typeof obj.sourceChatId === "string" ? obj.sourceChatId.trim() : "";
+  const forkedChatId = typeof obj.forkedChatId === "string" ? obj.forkedChatId.trim() : "";
+  const forkedAtMessageId = typeof obj.forkedAtMessageId === "string" ? obj.forkedAtMessageId.trim() : null;
+  if (!sourceChatId || !forkedChatId)
+    return;
+  Promise.all([
+    loadWorldStateDocument(storageApi(), sourceChatId, userId, true),
+    loadChatNotes(sourceChatId, userId)
+  ]).then(async ([sourceDoc, sourceNotes]) => {
+    const forkedDoc = forkWorldStateDocument(sourceDoc, forkedAtMessageId);
+    await saveWorldStateDocument(storageApi(), forkedChatId, forkedDoc, userId);
+    if (sourceNotes.chatNotes.trim()) {
+      await saveChatNotes(forkedChatId, {
+        chatNotes: sourceNotes.chatNotes,
+        oneShotNote: "",
+        forceNextTurn: false,
+        turnsSinceDirector: 0
+      }, userId);
+    }
+  }).catch((error) => {
+    spindle.log.warn(`LumiWorld could not copy forked chat state: ${error instanceof Error ? error.message : String(error)}`);
+  });
+});
 spindle.on?.("CHAT_SWITCHED", (payload, eventUserId) => {
   const userId = eventUserId || lastFrontendUserId;
   if (!userId)
     return;
-  rememberChatUser(extractChatId(payload), userId);
-  pushState(userId);
+  const chatId = extractChatId(payload);
+  activeUserChats.set(userId, chatId);
+  rememberChatUser(chatId, userId);
+  pushState(userId, chatId);
 });
+spindle.on?.("USER_LOGGED_OUT", (payload, eventUserId) => {
+  const loggedOutUserId = extractContextUserId(payload) ?? (typeof eventUserId === "string" && eventUserId.trim() ? eventUserId.trim() : null);
+  if (!loggedOutUserId)
+    return;
+  if (lastFrontendUserId === loggedOutUserId)
+    lastFrontendUserId = null;
+});
+function registerCommands() {
+  const commands = spindle.commands;
+  if (!commands || typeof commands.register !== "function")
+    return;
+  try {
+    commands.register([
+      {
+        id: "lumiworld.oneshot_note",
+        label: "LumiWorld: Steer next reply (one-shot note)",
+        description: "Add private guidance for LumiWorld's next Director note in this chat; clears automatically after the reply lands.",
+        keywords: ["lumiworld", "director", "note", "steer", "one-shot"],
+        scope: "chat"
+      },
+      {
+        id: "lumiworld.force_next",
+        label: "LumiWorld: Direct next reply (force run)",
+        description: "Toggle forcing the Director on the very next reply in this chat, bypassing cadence and Jev smart skipping.",
+        keywords: ["lumiworld", "director", "force", "next", "cadence"],
+        scope: "chat"
+      },
+      {
+        id: "lumiworld.toggle_director",
+        label: "LumiWorld: Toggle Director on/off",
+        description: "Enable or disable automatic LumiWorld Director notes.",
+        keywords: ["lumiworld", "director", "toggle", "enable", "disable"],
+        scope: "global"
+      },
+      {
+        id: "lumiworld.reset_world_state",
+        label: "LumiWorld: Reset scene state for this chat",
+        description: "Clear the saved World State ledger and checkpoints for the active chat.",
+        keywords: ["lumiworld", "world", "scene", "state", "reset"],
+        scope: "chat"
+      }
+    ]);
+    commands.onInvoked?.(async (commandId, ctx = {}) => {
+      const chatId = extractChatId(ctx) ?? (lastFrontendUserId ? activeUserChats.get(lastFrontendUserId) ?? null : null);
+      const userId = resolveUserId(chatId, extractContextUserId(ctx));
+      if (!userId)
+        return;
+      const toast = spindle.toast;
+      const promptApi = spindle.prompt;
+      const modalApi = spindle.modal;
+      if (commandId === "lumiworld.toggle_director") {
+        const current = await loadSettings(userId);
+        const next = await saveSettings({ enabled: !current.enabled }, userId);
+        await pushState(userId, chatId);
+        toast?.info?.(`LumiWorld Director ${next.enabled ? "enabled" : "disabled"}.`, { title: "LumiWorld", userId });
+        return;
+      }
+      if (!chatId) {
+        toast?.warning?.("Open a chat first to use this LumiWorld command.", { title: "LumiWorld", userId });
+        return;
+      }
+      if (commandId === "lumiworld.oneshot_note") {
+        const current = await loadChatNotes(chatId, userId);
+        const result = await promptApi?.input?.({
+          title: "LumiWorld One-Shot Note",
+          message: "Private guidance for the next reply in this chat. Clears automatically once the reply lands.",
+          placeholder: "e.g. Have the lights flicker and bring the captain to the door.",
+          defaultValue: current.oneShotNote,
+          submitLabel: "Save note",
+          multiline: true,
+          userId
+        });
+        if (!result || result.cancelled)
+          return;
+        const saved = await saveChatNotes(chatId, { oneShotNote: result.value ?? "" }, userId);
+        send({ type: "chat_notes_updated", chatId, chatNotes: saved }, userId);
+        toast?.success?.(saved.oneShotNote ? "One-shot note queued for next reply." : "One-shot note cleared.", { title: "LumiWorld", userId });
+        return;
+      }
+      if (commandId === "lumiworld.force_next") {
+        const current = await loadChatNotes(chatId, userId);
+        const saved = await saveChatNotes(chatId, { forceNextTurn: !current.forceNextTurn }, userId);
+        send({ type: "chat_notes_updated", chatId, chatNotes: saved }, userId);
+        toast?.info?.(saved.forceNextTurn ? "Director will run on the next reply." : "Force next reply cancelled.", { title: "LumiWorld", userId });
+        return;
+      }
+      if (commandId === "lumiworld.reset_world_state") {
+        const confirm = modalApi?.confirm ? await modalApi.confirm({
+          title: "Reset Scene State",
+          message: "Clear LumiWorld's saved location, tension, danger, cast, threads, hooks, pressures, relationships, and checkpoints for this chat?",
+          variant: "danger",
+          confirmLabel: "Reset",
+          userId
+        }) : { confirmed: true };
+        if (!confirm?.confirmed)
+          return;
+        const fresh = defaultWorldStateDocument();
+        await saveWorldStateDocument(storageApi(), chatId, fresh, userId);
+        send({ type: "world_state_updated", chatId, worldState: fresh.state, checkpointCount: 0 }, userId);
+        toast?.success?.("Scene state reset for this chat.", { title: "LumiWorld", userId });
+      }
+    });
+  } catch (error) {
+    spindle.log.warn(`LumiWorld could not register commands: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+registerCommands();
 permissionsApi()?.onDenied?.(({ permission, operation }) => {
   spindle.log.warn(`LumiWorld permission denied for ${operation}: ${permission}`);
 });
 spindle.onFrontendMessage(async (raw, userId) => {
   lastFrontendUserId = userId;
   const message = raw;
-  if ("chatId" in message)
-    rememberChatUser(message.chatId, userId);
+  if ("chatId" in message) {
+    const incomingChatId = typeof message.chatId === "string" && message.chatId.trim() ? message.chatId.trim() : null;
+    if (message.chatId !== undefined)
+      activeUserChats.set(userId, incomingChatId);
+    rememberChatUser(incomingChatId, userId);
+  }
   try {
     await ensureFolders(userId);
     switch (message.type) {
       case "ready":
       case "refresh_state":
-        await pushState(userId);
+        await pushState(userId, message.chatId !== undefined ? message.chatId ?? null : undefined);
         break;
       case "save_settings":
         try {
@@ -3681,6 +5656,48 @@ spindle.onFrontendMessage(async (raw, userId) => {
           }, userId);
         }
         break;
+      case "save_chat_notes": {
+        const saved = await saveChatNotes(message.chatId, message.patch, userId);
+        send({ type: "chat_notes_updated", chatId: message.chatId, chatNotes: saved }, userId);
+        break;
+      }
+      case "force_next_turn": {
+        const saved = await saveChatNotes(message.chatId, { forceNextTurn: message.enabled }, userId);
+        send({ type: "chat_notes_updated", chatId: message.chatId, chatNotes: saved }, userId);
+        break;
+      }
+      case "update_world_state": {
+        const doc = await loadWorldStateDocument(storageApi(), message.chatId, userId, true);
+        const nextState = applyManualWorldStateEdit(doc.state, message.patch);
+        const updatedDoc = { ...doc, state: nextState };
+        await saveWorldStateDocument(storageApi(), message.chatId, updatedDoc, userId);
+        send({
+          type: "world_state_updated",
+          chatId: message.chatId,
+          worldState: updatedDoc.state,
+          checkpointCount: updatedDoc.checkpoints.length
+        }, userId);
+        break;
+      }
+      case "reset_world_state": {
+        const fresh = defaultWorldStateDocument();
+        await saveWorldStateDocument(storageApi(), message.chatId, fresh, userId);
+        send({
+          type: "world_state_updated",
+          chatId: message.chatId,
+          worldState: fresh.state,
+          checkpointCount: 0
+        }, userId);
+        break;
+      }
+      case "apply_jev_preset": {
+        const current = await loadSettings(userId);
+        const nextJev = applyJevPreset(current.jev, message.presetId);
+        const settings = await saveSettings({ jev: nextJev }, userId);
+        await pushState(userId);
+        send({ type: "settings_saved", revision: 0, settings }, userId);
+        break;
+      }
       case "test_controller":
         await runControllerTest(userId, message.settings);
         await pushState(userId);

@@ -10,17 +10,24 @@ import {
   PRE_CONTEXT_DEFAULT_USER_TEMPLATE,
   PRE_REBRAND_DEFAULT_SYSTEM_TEMPLATE,
   appendRunLog,
+  buildBackgroundSpatialSyncMessages,
   buildControllerMessages,
+  chatNotesPath,
   currentUserContextMessages,
   buildInjectedDirective,
   describeEmptyControllerResponse,
   extractControllerResponseText,
   formatPromptForController,
+  insertInjectedDirective,
+  normalizeChatNotes,
   normalizeRunLog,
   normalizeSettings,
   parseControllerDirective,
   parseControllerDirectiveFromResponse,
+  parseControllerOutputFromResponse,
+  parseControllerStatePatch,
   parseControllerThreadLabelFromResponse,
+  parseSpatialPatch,
   resolveControllerTarget,
   resolveWorldInfoContextMessages,
   extractActivatedWorldInfoEntries,
@@ -759,5 +766,187 @@ describe("run log retention", () => {
     expect(runs[0]?.trace?.incomingMessagesJson).toContain("chat text");
     expect(runs[0]?.jev?.phases[0]?.requestJson).toContain("chat text");
     expect(runs[0]?.jev?.revision?.revisedDirective).toBe("revised");
+  });
+});
+
+describe("v0.6 cache-friendly injection, structured state_patch, and chat notes", () => {
+  const historyMsg = (role: "user" | "assistant", content: string): LlmMessageLike => ({
+    role, content, __isChatHistory: true,
+  });
+
+  test("inserts Director note at before_last_user, after_chat_history, depth, and top", () => {
+    const base: LlmMessageLike[] = [
+      { role: "system", content: "System prompt" },
+      historyMsg("user", "First user"),
+      historyMsg("assistant", "First reply"),
+      historyMsg("user", "Latest user"),
+      { role: "system", content: "Post-history note" },
+    ];
+    const injected: LlmMessageLike = { role: "system", content: "[LumiWorld Director]\nMove." };
+
+    const beforeLast = insertInjectedDirective(base, injected, { injectionPosition: "before_last_user", injectionDepth: 1 });
+    expect(beforeLast.insertedIndex).toBe(3);
+    expect(beforeLast.messages[0]!.content).toBe("System prompt");
+    expect(beforeLast.messages[3]).toBe(injected);
+    expect(beforeLast.messages[4]!.content).toBe("Latest user");
+
+    const afterHistory = insertInjectedDirective(base, injected, { injectionPosition: "after_chat_history", injectionDepth: 1 });
+    expect(afterHistory.insertedIndex).toBe(4);
+    expect(afterHistory.messages[4]).toBe(injected);
+
+    const depth2 = insertInjectedDirective(base, injected, { injectionPosition: "depth", injectionDepth: 2 });
+    expect(depth2.insertedIndex).toBe(2);
+    expect(depth2.messages[2]).toBe(injected);
+    expect(depth2.messages[3]!.content).toBe("First reply");
+
+    const top = insertInjectedDirective(base, injected, { injectionPosition: "top", injectionDepth: 1 });
+    expect(top.insertedIndex).toBe(0);
+    expect(top.messages[0]).toBe(injected);
+  });
+
+  test("parses structured state_patch alongside director_note and clamps values", () => {
+    const raw = JSON.stringify({
+      director_note: "Let the harbour bell ring.",
+      thread_label: "Harbour blockade",
+      state_patch: {
+        location: "North Pier",
+        danger_delta: 9,
+        tension_delta: -9,
+        characters_add: ["Harbourmaster"],
+        hook_add: "Unlit barge drifting in",
+        pressure_add: "Patrol boats closing",
+        relationship_delta: { character: "Harbourmaster", delta: 2 },
+        clock_advance_minutes: 30,
+      },
+    });
+    const parsed = parseControllerOutputFromResponse({ content: raw });
+    expect(parsed.directive).toBe("Let the harbour bell ring.");
+    expect(parsed.threadLabel).toBe("Harbour blockade");
+    expect(parsed.statePatch).toEqual({
+      location: "North Pier",
+      dangerDelta: 2,
+      tensionDelta: -2,
+      charactersAdd: ["Harbourmaster"],
+      hookAdd: "Unlit barge drifting in",
+      pressureAdd: "Patrol boats closing",
+      relationshipDelta: { character: "Harbourmaster", delta: 2 },
+      clockAdvanceMinutes: 30,
+    });
+    expect(parseControllerStatePatch("Plain text directive.")).toBeNull();
+  });
+
+  test("normalizes chat notes and syncs worldStateEnabled settings", () => {
+    expect(chatNotesPath("chat-1")).toBe("chats/chat-1/notes.json");
+    const notes = normalizeChatNotes({ chatNotes: "  Keep rain heavy ", oneShotNote: "  Drop the key ", forceNextTurn: true, turnsSinceDirector: 2 });
+    expect(notes.chatNotes).toBe("Keep rain heavy");
+    expect(notes.oneShotNote).toBe("Drop the key");
+    expect(notes.forceNextTurn).toBe(true);
+    expect(notes.turnsSinceDirector).toBe(2);
+
+    const synced = normalizeSettings({ worldStateEnabled: false, injectionPosition: "depth", injectionDepth: 3, cadenceEveryNTurns: 4 });
+    expect(synced.worldStateEnabled).toBe(false);
+    expect(synced.jev.worldStateEnabled).toBe(false);
+    expect(synced.injectionPosition).toBe("depth");
+    expect(synced.injectionDepth).toBe(3);
+    expect(synced.cadenceEveryNTurns).toBe(4);
+  });
+
+  test("parses spatial_patch (nested and top-level), bundles spatial continuity, and builds background sync prompt", () => {
+    const nested = parseControllerStatePatch(JSON.stringify({
+      director_note: "Keep tension tight.",
+      state_patch: {
+        location: "Dim Study",
+        space: {
+          layout_notes: "Desk faces the locked doorway.",
+          zones_add: ["Oak Desk", "Doorway"],
+          actors_upsert: [
+            { name: "Ada", zone: "Oak Desk", posture: "sitting on edge", orientation: "facing door", holding: "letter" },
+          ],
+          objects_upsert: [{ name: "Brass Lantern", zone: "Oak Desk", state: "lit" }],
+        },
+      },
+    }));
+    expect(nested?.space?.layoutNotes).toBe("Desk faces the locked doorway.");
+    expect(nested?.space?.actorsUpsert?.[0]).toEqual({
+      name: "Ada", zone: "Oak Desk", posture: "sitting on edge", orientation: "facing door", holding: "letter",
+    });
+    expect(nested?.space?.objectsUpsert?.[0]).toEqual({ name: "Brass Lantern", zone: "Oak Desk", state: "lit" });
+
+    const topLevel = parseSpatialPatch(JSON.stringify({
+      spatial_patch: { actors_upsert: [{ name: "Alex", zone: "Doorway", posture: "standing rigid" }] },
+    }));
+    expect(topLevel?.actorsUpsert?.[0]?.zone).toBe("Doorway");
+
+    const bundled = buildInjectedDirective("Have Ada glance at the lock.", "- Oak Desk: Ada (sitting on edge)");
+    expect(bundled).toContain("[LumiWorld Director]");
+    expect(bundled).toContain("[Physical Space & Blocking]");
+    expect(bundled).toContain("- Oak Desk: Ada (sitting on edge)");
+
+    const bgMsgs = buildBackgroundSpatialSyncMessages({
+      previousSpatialSummary: "- Doorway: Alex (standing)",
+      location: "Dim Study",
+      latestPlayerAction: "I sit on the sofa.",
+      assistantReply: "Ada walks over to the sofa and kneels beside you.",
+      userName: "Alex",
+      characterName: "Ada",
+    });
+    expect(bgMsgs).toHaveLength(2);
+    expect(bgMsgs[1]!.content).toContain("Ada walks over to the sofa");
+  });
+
+  test("recovers director_note, thread_label, and nested space state_patch when LLM omits trailing closing brace or fence", () => {
+    const missingFinalBrace = `{"director_note":"Have the tossed Poké Ball snap open mid-air to release Ninetales in a burst of pale flame, its nine tails fanning wide as it plants itself between Diancie and Delphox — but make it clear Ninetales obeys Steven's cue only grudgingly, ears pinned back at the crowd noise. Let Serena catch the second ball and hesitate one heartbeat, then grab Diancie's hand and bolt for the harbor steps with Bonnie and Clemont, leaving Steven and Ash holding the plaza. Escalate Merilyn's reaction: she recognizes the Key Stone bracelet and the Ultra Class implication, and instead of pressing the attack she whistles sharply — a signal — because Riot is already dropping from the terracotta overhang to cut off the harbor route, forcing Serena's escape to stall at the top of the steps. Keep the Carbink retainers off-screen and their fate at the fountain court unresolved. Do not reveal what Merilyn's whistle summons beyond Riot's movement, and do not let Diancie's power or the pink diamond come up.","thread_label":"Orsay City plaza ambush","state_patch":{"danger_delta":1,"tension_delta":1,"characters_add":["Ninetales"],"hook_add":"Riot drops to block the harbor escape route","relationship_delta":{"character":"Ninetales","delta":0},"space":{"layout_notes":"Open cobblestone plaza outside the mall's glass doors; broad stone planter to the west, café umbrellas along the curb, harbor avenue and steps descending to the south, narrow side alley to the east beneath terracotta awnings","actors_upsert":[{"name":"Steven","zone":"plaza center","posture":"standing, Poké Balls drawn","orientation":"facing Merilyn and Delphox","holding":"Poké Ball belt"},{"name":"Ninetales","zone":"between Diancie and Delphox","posture":"braced low, tails fanned","orientation":"facing Delphox","holding":""},{"name":"Serena","zone":"harbor steps top","posture":"running, gripping Diancie's hand","orientation":"facing south toward harbor","holding":"Poké Ball"},{"name":"Diancie","zone":"harbor steps top","posture":"being pulled along","orientation":"facing south","holding":""},{"name":"Bonnie","zone":"harbor steps top","posture":"running","orientation":"facing south","holding":"shoulder bag"},{"name":"Clemont","zone":"harbor steps top","posture":"running, glancing back","orientation":"facing south","holding":"backpack"},{"name":"Ash","zone":"plaza center","posture":"low stance","orientation":"facing Merilyn","holding":""},{"name":"Froakie","zone":"plaza center","posture":"crouched in front of flames","orientation":"facing Delphox","holding":""},{"name":"Merilyn Flame","zone":"near stone planter","posture":"standing, one hand raised from whistle","orientation":"facing Steven","holding":""},{"name":"Delphox","zone":"near stone planter","posture":"wand drawn back","orientation":"facing Ninetales","holding":"burning branch"},{"name":"Ninja Riot","zone":"harbor steps top","posture":"landing from overhang","orientation":"facing Serena's group","holding":""},{"name":"Greninja","zone":"harbor steps top","posture":"hunkered","orientation":"facing Serena's group","holding":""}]}}`;
+    const parsed = parseControllerOutputFromResponse({ content: missingFinalBrace });
+    expect(parsed.directive).toMatch(/^Have the tossed Poké Ball snap open mid-air/);
+    expect(parsed.directive).not.toContain('"state_patch"');
+    expect(parsed.threadLabel).toBe("Orsay City plaza ambush");
+    expect(parsed.statePatch?.dangerDelta).toBe(1);
+    expect(parsed.statePatch?.tensionDelta).toBe(1);
+    expect(parsed.statePatch?.charactersAdd).toEqual(["Ninetales"]);
+    expect(parsed.statePatch?.hookAdd).toBe("Riot drops to block the harbor escape route");
+    expect(parsed.statePatch?.space?.layoutNotes).toContain("Open cobblestone plaza");
+    expect(parsed.statePatch?.space?.actorsUpsert).toHaveLength(12);
+    expect(parsed.statePatch?.space?.actorsUpsert?.[0]).toEqual({
+      name: "Steven",
+      zone: "plaza center",
+      posture: "standing, Poké Balls drawn",
+      orientation: "facing Merilyn and Delphox",
+      holding: "Poké Ball belt",
+    });
+    expect(parsed.statePatch?.space?.actorsUpsert?.[1]?.holding).toBe("");
+
+    const unclosedFenceWithTrailingComma = "```json\n{\"director_note\":\"Make the lights flicker.\",\"spatial_patch\":{\"actors_upsert\":[{\"name\":\"Ada\",\"zone\":\"doorway\",},],}\n";
+    const recovered = parseControllerOutputFromResponse({ content: unclosedFenceWithTrailingComma });
+    expect(recovered.directive).toBe("Make the lights flicker.");
+    expect(recovered.statePatch?.space?.actorsUpsert?.[0]).toEqual({ name: "Ada", zone: "doorway" });
+  });
+
+  test("prompts the Director to populate location when unset and accepts location fallbacks", () => {
+    const snapshot = { prompt: "Scene text", truncated: false, originalChars: 10, includedChars: 10, messageCount: 1 };
+    const msgsMissing = buildControllerMessages(
+      normalizeSettings({ worldStateEnabled: true }),
+      snapshot,
+      { generationType: "normal", chatId: "c1", connectionId: "conn-1", worldLocationMissing: true },
+    );
+    expect(String(msgsMissing[0]!.content)).toContain("no location set yet");
+
+    const msgsPresent = buildControllerMessages(
+      normalizeSettings({ worldStateEnabled: true }),
+      snapshot,
+      { generationType: "normal", chatId: "c1", connectionId: "conn-1", worldLocationMissing: false },
+    );
+    expect(String(msgsPresent[0]!.content)).not.toContain("no location set yet");
+
+    const fromSpatial = parseControllerStatePatch(JSON.stringify({
+      director_note: "Move fast.",
+      spatial_patch: { location: "Orsay City Plaza", actors_upsert: [{ name: "Steven", zone: "plaza center" }] },
+    }));
+    expect(fromSpatial?.location).toBe("Orsay City Plaza");
+
+    const fromRoot = parseControllerStatePatch(JSON.stringify({
+      director_note: "Move fast.",
+      location: "Harbor Steps",
+    }));
+    expect(fromRoot?.location).toBe("Harbor Steps");
   });
 });

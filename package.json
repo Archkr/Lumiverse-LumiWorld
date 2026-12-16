@@ -1,6 +1,6 @@
 {
   "name": "lumiverse-lumi-world",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,7 +12,9 @@
   },
   "devDependencies": {
     "@types/bun": "^1.3.14",
-    "lumiverse-spindle-types": "0.6.49",
+    "@types/jsdom": "^27.0.0",
+    "jsdom": "^27.0.0",
+    "lumiverse-spindle-types": "0.6.88",
     "typescript": "^5.9.3"
   }
 }
