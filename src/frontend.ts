@@ -1,4 +1,9 @@
-import type { SpindleFrontendContext } from "lumiverse-spindle-types";
+import type {
+  SpindleConnectionOrganizationSnapshot,
+  SpindleFrontendContext,
+  SpindleGuideDefinition,
+  SpindleSelectOption,
+} from "lumiverse-spindle-types";
 import {
   BUILTIN_PROMPT_PRESET_ID, DEFAULT_CHAT_NOTES, DEFAULT_SETTINGS, VISIBLE_GENERATION_TYPES, normalizeSettings,
   type ChatNotesState, type GateDefinition, type GateFallback, type GatePolicy, type InjectionPosition,
@@ -17,19 +22,130 @@ import {
 import type { BackendToFrontend, FrontendState, FrontendToBackend } from "./types";
 
 const VERSION = "0.6.0";
-const GUIDE_MARKDOWN = [
-  "# LumiWorld v0.6 Guide",
-  "",
-  "LumiWorld maintains a per-chat **World State** ledger and spatial map, and prepares a private **Director note** before your chat model writes its next reply.",
-  "",
-  "## Three Views",
-  "- **World**: Your live play dashboard — inspect, edit, or lock the scene (location, tension, danger, clock), view the Visual Zone Map, steer the next reply with one-shot or per-chat notes, and review story threads, hooks, pressures, cast, and relationships.",
-  "- **Director**: Set up your Director connection, inspect recent Director turns, choose triggers/placement/cadence, manage context & physical-space tracking switches, global notes, and prompt presets.",
-  "- **Jev**: Optional fast System-1 adviser — inspect the last turn trace, switch quick presets, and tune verification guardrails and decisions.",
-  "",
-  "## Command Palette Shortcuts",
-  "Open Lumiverse's Command Palette (`Cmd/Ctrl+K`) and search **LumiWorld** to queue a one-shot note, force the Director on the next reply, toggle the Director, or reset scene state.",
-].join("\n");
+type MultiPageGuideDefinition = SpindleGuideDefinition & {
+  pages?: Array<{ path: string; title?: string; markdown: string }>;
+};
+const GUIDE_DEFINITION: MultiPageGuideDefinition = {
+  title: "LumiWorld Guide",
+  markdown: [
+    "# LumiWorld v0.6 Guide",
+    "",
+    "LumiWorld maintains a per-chat **World State** ledger and spatial map, and prepares a private **Director note** before your chat model writes its next reply.",
+    "",
+    "## Topics",
+    "- [World State & Physical Space](world-state.md) — Scene ledger, Visual Zone Map, per-field locks, background spatial sync, timeline checkpoints, and per-chat / one-shot notes.",
+    "- [Director Setup & Context](director.md) — Connections, strong-target routing, triggers, cache-friendly placement, cadence, context toggles, and prompt presets.",
+    "- [Jev & Decision Models](jev.md) — Native Decision providers, quick presets, confidence floors, verification guardrails, and turn diagnostics.",
+    "- [Shortcuts & Troubleshooting](shortcuts.md) — Command Palette actions, Prompt Breakdown inspection, and common tips.",
+    "",
+    "## Three Views",
+    "- **World**: Your live play dashboard — inspect, edit, or lock the scene (location, tension, danger, clock), view the Visual Zone Map, steer the next reply with one-shot or per-chat notes, and review story threads, hooks, pressures, cast, and relationships.",
+    "- **Director**: Set up your Director connection, inspect recent Director turns, choose triggers/placement/cadence, manage context & physical-space tracking switches, global notes, and prompt presets.",
+    "- **Jev**: Optional fast System-1 adviser — inspect the last turn trace, switch quick presets, and tune verification guardrails and decisions.",
+  ].join("\n"),
+  pages: [
+    {
+      path: "world-state.md",
+      title: "World State & Physical Space",
+      markdown: [
+        "# World State & Physical Space",
+        "",
+        "LumiWorld saves a per-chat World State ledger (`chats/<chatId>/world.json`) that works standalone via structured Director `state_patch` output and with Jev enabled.",
+        "",
+        "## Tracked Scene Fields",
+        "- **Location**, **Tension** (`0–5`), **Danger** (`0–5`), and **In-world Clock** (`+15m`, `+1h`, `+1d`, reset).",
+        "- **Present Cast**, **Story Threads**, **Open Hooks**, **Offscreen Pressures**, and **Relationships** (`-10` to `+10`).",
+        "- **Physical Space & Blocking**: room layout/barriers, named zones, prop states, and per-character zone, posture, facing/proximity, and held items.",
+        "",
+        "## Visual Zone Map & Locks",
+        "- Characters and props group visually by zone with one-click zone moves and inline posture editing.",
+        "- Lock any field, room layout, or individual character so automatic updates never overwrite manual edits.",
+        "- Enable **Sync space after each reply (background)** in Director settings for a lightweight async reconciliation pass after each assistant reply with zero wait time added to generation.",
+        "",
+        "## Timeline Checkpoints & Notes",
+        "- Commits are staged during interception and saved with `(messageId, swipeId)` checkpoints only after a reply succeeds.",
+        "- Swipes, message deletions, and chat forks automatically keep the ledger synced.",
+        "- **One-shot notes** steer the next reply (bypassing cadence and Jev skips) and clear automatically once it lands; **Chat notes** stay isolated to the current chat.",
+        "",
+        "[Back to overview](index.md)",
+      ].join("\n"),
+    },
+    {
+      path: "director.md",
+      title: "Director Setup & Context",
+      markdown: [
+        "# Director Setup & Context",
+        "",
+        "## Connections & Routing",
+        "- Choose a saved Lumiverse LLM connection (organized by your Lumiverse folders when available) and an optional model override.",
+        "- Configure an optional **Strong Director** target for Jev's **Model routing** gate when a turn warrants a stronger model.",
+        "",
+        "## Placement & Cadence",
+        "- **Before last user message (default)**: keeps prefix KV caches warm and improves adherence.",
+        "- **After chat history**, **At chat history depth**, and **Top of prompt (Legacy)** are also available, along with **System** or **User** role selection.",
+        "- Set **Run cadence** above `1` to run every N turns unless forced or steered with a one-shot note.",
+        "",
+        "## Context Sources",
+        "- **Character** & **User persona**: active card description/personality and persona details.",
+        "- **Activated World Info**: parallel-fetched lore entries active for the current turn.",
+        "- **Long-term chat memories**: semantically recalled earlier conversation chunks when Lumiverse chat vectorization is enabled.",
+        "- **Scene state ledger**: feeds the current World State back into the Director.",
+        "",
+        "## Prompt Presets",
+        "- Create named system/user template presets under **Advanced settings → Prompt templates** while keeping **Built-in default** read-only.",
+        "",
+        "[Back to overview](index.md)",
+      ].join("\n"),
+    },
+    {
+      path: "jev.md",
+      title: "Jev & Decision Models",
+      markdown: [
+        "# Jev & Decision Models",
+        "",
+        "Jev uses Lumiverse's native **Decision connections** (`decisions-v1`). Built-in providers include **OpenRouter**, **NanoGPT**, **TypeSafe**, and **Inception** (Mercury Decide).",
+        "",
+        "## Quick Presets",
+        "- **Core**: balanced default guardrails and smart triggering.",
+        "- **Lite**: minimal gating for lower latency.",
+        "- **Strict**: tighter continuity, agency, and boundary verification.",
+        "- **Storyteller**: enables narrative pacing, hooks, callbacks, and world progression guidance.",
+        "",
+        "## How a Turn Runs",
+        "1. **Pre-Director batch**: smart trigger, context filtering, compaction, model routing, and narrative guidance in one request.",
+        "2. **Director draft**: writes the private note and optional `state_patch` / `spatial_patch`.",
+        "3. **Verification batch**: checks player agency, continuity, duplicates, intent, and boundaries; triggers at most one bounded repair + recheck if needed.",
+        "",
+        "Inspect **Last recorded Jev turn** to review exact answers, probabilities, confidence floors, tokens, and fallbacks.",
+        "",
+        "[Back to overview](index.md)",
+      ].join("\n"),
+    },
+    {
+      path: "shortcuts.md",
+      title: "Shortcuts & Troubleshooting",
+      markdown: [
+        "# Shortcuts & Troubleshooting",
+        "",
+        "## Command Palette (`Cmd/Ctrl+K`)",
+        "- **LumiWorld: Steer next reply (one-shot note)** — queue private guidance for the next reply.",
+        "- **LumiWorld: Direct next reply (force run)** — bypass cadence and Jev smart skipping on the next reply.",
+        "- **LumiWorld: Toggle Director on/off** — enable or disable automatic Director notes globally.",
+        "- **LumiWorld: Reset scene state for this chat** — clear the active chat's World State and checkpoints.",
+        "",
+        "## Inspecting Output",
+        "- Open Lumiverse's **Prompt Breakdown** after a reply and look for **LumiWorld Director** at its inserted index.",
+        "- Prompt previews and dry runs automatically skip both the Director and Jev.",
+        "",
+        "## Troubleshooting",
+        "- If a connection or permission warning appears at the top of the drawer, grant the listed permission in **Settings → Extensions**.",
+        "- If a Director call times out, fails, or is cancelled, Lumiverse continues the normal reply without blocking.",
+        "",
+        "[Back to overview](index.md)",
+      ].join("\n"),
+    },
+  ],
+};
 const ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5.5"/><path d="M7.35 9.06A10.2 3.3 0 1 0 16.65 9.06" transform="rotate(-28 12 12)"/><path d="M5.8 2.9c.25 1.35.95 2.05 2.3 2.3-1.35.25-2.05.95-2.3 2.3-.25-1.35-.95-2.05-2.3-2.3 1.35-.25 2.05-.95 2.3-2.3Z" fill="currentColor" stroke="none"/><circle cx="18.4" cy="17.6" r="1.05" fill="currentColor" stroke="none"/></svg>`;
 const LABELS: Record<string, string> = {
   normal: "New reply", continue: "Continue", regenerate: "Regenerate", swipe: "Swipe", impersonate: "Impersonate",
@@ -45,7 +161,8 @@ const CSS = `
 .lw-icon svg { width:25px; height:25px; }
 .lw-title { margin:0; font-size:22px; line-height:1.2; font-weight:650; letter-spacing:-.5px; }
 .lw-title-row { display:flex; align-items:center; gap:8px; }
-.lw-tabs { position:sticky; top:0; z-index:2; display:flex; gap:2px; margin:2px 0 16px; padding:3px; border:1px solid var(--lumiverse-border); border-radius:10px; background:var(--lumiverse-surface-raised); backdrop-filter:blur(8px); }
+.lw-tabs { position:sticky; top:0; z-index:2; display:flex; gap:2px; margin:2px 0 16px; padding:3px; border:1px solid var(--lumiverse-border); border-radius:10px; background:var(--lumiverse-surface-raised); }
+html[data-glass] .lw-tabs { backdrop-filter:blur(var(--lcs-glass-blur,8px)) saturate(var(--lcs-liquid-saturation,1)) var(--lcs-liquid-filter, ); -webkit-backdrop-filter:blur(var(--lcs-glass-blur,8px)) saturate(var(--lcs-liquid-saturation,1)) var(--lcs-liquid-filter, ); }
 .lw-tab { position:relative; flex:1 1 0; display:flex; align-items:center; justify-content:center; min-width:0; min-height:34px; padding:6px 10px; border:0; border-radius:7px; color:var(--lumiverse-text-muted); background:transparent; font:inherit; font-size:12.5px; font-weight:600; cursor:pointer; transition:background .15s,color .15s; }
 .lw-tab-content { display:inline-flex; align-items:center; gap:7px; min-width:0; max-width:100%; }
 .lw-tab-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -225,6 +342,7 @@ const CSS = `
 .lw-run-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
 .lw-run-preview { margin:0; color:var(--lumiverse-text); font-size:12px; line-height:1.45; overflow-wrap:anywhere; }
 .lw-phase-pill { display:inline-flex; align-items:center; gap:7px; margin:4px 8px; padding:4px 10px; border:1px solid var(--lumiverse-primary-muted); border-radius:999px; background:var(--lumiverse-primary-soft); color:var(--lumiverse-primary-text); font:11.5px/1.3 var(--lumiverse-font-family,system-ui,sans-serif); font-weight:600; }
+html[data-glass] .lw-phase-pill { backdrop-filter:blur(var(--lcs-glass-blur,8px)) saturate(var(--lcs-liquid-saturation,1)) var(--lcs-liquid-filter, ); -webkit-backdrop-filter:blur(var(--lcs-glass-blur,8px)) saturate(var(--lcs-liquid-saturation,1)) var(--lcs-liquid-filter, ); }
 .lw-phase-pill-dot { width:6px; height:6px; border-radius:50%; background:var(--lumiverse-primary); animation:lw-pulse 1.2s ease-in-out infinite; }
 @keyframes lw-pulse { 0%,100%{opacity:1;} 50%{opacity:.35;} }
 
@@ -322,8 +440,81 @@ export class SettingsSaveQueue {
     if (this.inFlightRevision === revision) this.inFlightRevision = null;
     return this.isDirty;
   }
+  reset(): void {
+    this.revision = 0;
+    this.savedRevision = 0;
+    this.inFlightRevision = null;
+  }
   get isInFlight(): boolean { return this.inFlightRevision !== null; }
   get isDirty(): boolean { return this.revision > this.savedRevision; }
+}
+
+export function buildOrganizedConnectionOptions(
+  connections: ConnectionOption[],
+  organization: SpindleConnectionOrganizationSnapshot | null | undefined,
+  options: {
+    selectedId?: string | null;
+    unavailableLabel?: string;
+    includeDefaultBadge?: boolean;
+  } = {},
+): SpindleSelectOption[] {
+  const byId = new Map<string, ConnectionOption>();
+  for (const connection of connections) byId.set(connection.id, connection);
+
+  const toOption = (connection: ConnectionOption, group: string): SpindleSelectOption => ({
+    value: connection.id,
+    label: connection.name || connection.id,
+    sublabel: [
+      connection.provider,
+      connection.model,
+      options.includeDefaultBadge && connection.isDefault ? "default" : null,
+      connection.hasApiKey ? null : "No API key",
+    ].filter(Boolean).join(" · "),
+    group,
+  });
+
+  const result: SpindleSelectOption[] = [];
+  const placed = new Set<string>();
+
+  if (organization && Array.isArray(organization.folders) && organization.folders.length > 0) {
+    const hasNamedFolders = organization.folders.some((folder) => typeof folder.name === "string" && folder.name.trim().length > 0);
+    if (!hasNamedFolders && Array.isArray(organization.recentConnectionIds) && organization.recentConnectionIds.length > 0) {
+      for (const recentId of organization.recentConnectionIds.slice(0, 4)) {
+        const connection = byId.get(recentId);
+        if (!connection || placed.has(recentId)) continue;
+        placed.add(recentId);
+        result.push(toOption(connection, "Recently used"));
+      }
+    }
+    for (const folder of organization.folders) {
+      const folderGroup = hasNamedFolders
+        ? (typeof folder.name === "string" && folder.name.trim() ? folder.name.trim() : "Uncategorized")
+        : null;
+      for (const id of folder.connectionIds) {
+        const connection = byId.get(id);
+        if (!connection || placed.has(id)) continue;
+        placed.add(id);
+        result.push(toOption(connection, folderGroup ?? (connection.provider || "Connections")));
+      }
+    }
+  }
+
+  for (const connection of connections) {
+    if (placed.has(connection.id)) continue;
+    placed.add(connection.id);
+    result.push(toOption(connection, connection.provider || "Connections"));
+  }
+
+  if (options.selectedId && !placed.has(options.selectedId)) {
+    result.unshift({
+      value: options.selectedId,
+      label: options.unavailableLabel || "Saved connection unavailable",
+      sublabel: options.selectedId,
+      group: "Unavailable",
+    });
+  }
+
+  return result;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -422,6 +613,8 @@ export function setup(ctx: SpindleFrontendContext) {
   let decisionCatalogSignature: string | null = null;
   let nextDecisionCatalogRequestId = 0;
   let pendingDecisionCatalogRequestId: number | null = null;
+  let llmOrgSnapshot: SpindleConnectionOrganizationSnapshot | null = null;
+  let decisionOrgSnapshot: SpindleConnectionOrganizationSnapshot | null = null;
   let advancedOpen = false;
   let templatesOpen = false;
   let pendingPresetDeleteId: string | null = null;
@@ -461,7 +654,7 @@ export function setup(ctx: SpindleFrontendContext) {
     id: "lumi-world", title: "LumiWorld", shortName: "World", headerTitle: "LumiWorld",
     description: "Private Director notes and per-chat World State for chat replies",
     keywords: ["lumiworld", "world", "director", "scene", "jev", "prompt"],
-    guide: { title: "LumiWorld Guide", markdown: GUIDE_MARKDOWN },
+    guide: GUIDE_DEFINITION,
     iconSvg: ICON,
   });
   cleanups.push(() => drawer.destroy());
@@ -707,14 +900,10 @@ export function setup(ctx: SpindleFrontendContext) {
   function connectionField(strong = false): HTMLElement {
     const slot = el("div", "lw-control");
     const connectionId = strong ? draft.strongConnectionId : draft.connectionId;
-    const options = (state?.connections ?? []).map((connection) => ({
-      value: connection.id, label: connection.name || connection.id,
-      sublabel: [connection.provider, connection.model, connection.hasApiKey ? null : "No API key"].filter(Boolean).join(" · "),
-      group: connection.provider || "Connections",
-    }));
-    if (connectionId && !options.some((option) => option.value === connectionId)) {
-      options.unshift({ value: connectionId, label: "Saved connection unavailable", sublabel: connectionId, group: "Unavailable" });
-    }
+    const options = buildOrganizedConnectionOptions(state?.connections ?? [], llmOrgSnapshot, {
+      selectedId: connectionId,
+      unavailableLabel: "Saved connection unavailable",
+    });
     const change = (value: string) => strong
       ? mutate({ strongConnectionId: value || null, strongModelOverride: "" }, true)
       : mutate({ connectionId: value || null, modelOverride: "" }, true);
@@ -902,18 +1091,54 @@ export function setup(ctx: SpindleFrontendContext) {
   }
 
   function decisionConnectionField(): HTMLElement {
+    const slot = el("div", "lw-control");
     const selected = selectedDecisionConnection();
-    const options = [{ value: "", label: `Account default${draft.jev.connectionId === null && selected ? ` · ${selected.name || selected.id}` : ""}` },
-      ...(state?.decisionConnections ?? []).map((connection) => ({
-        value: connection.id,
-        label: `${connection.name || connection.id} · ${connection.provider}${connection.isDefault ? " · default" : ""}`,
-      }))];
-    if (draft.jev.connectionId && !options.some((option) => option.value === draft.jev.connectionId)) {
-      options.push({ value: draft.jev.connectionId, label: `Saved connection unavailable · ${draft.jev.connectionId}` });
-    }
-    return field("Decision connection", selectControl(draft.jev.connectionId ?? "", options, "Decision connection", (value) => {
+    const defaultLabel = `Account default${draft.jev.connectionId === null && selected ? ` · ${selected.name || selected.id}` : ""}`;
+    const organizedOptions = buildOrganizedConnectionOptions(state?.decisionConnections ?? [], decisionOrgSnapshot, {
+      selectedId: draft.jev.connectionId,
+      unavailableLabel: "Saved connection unavailable",
+      includeDefaultBadge: true,
+    });
+    const change = (value: string) => {
       mutateJev({ connectionId: value || null, model: "" }, true);
-    }), "Manage providers and API keys in Lumiverse’s Decision connections.");
+    };
+    const fallback = () => {
+      const byId = new Map((state?.decisionConnections ?? []).map((connection) => [connection.id, connection]));
+      const fallbackOptions = [
+        { value: "", label: defaultLabel },
+        ...organizedOptions.map((option) => {
+          const connection = byId.get(option.value);
+          return {
+            value: option.value,
+            label: connection
+              ? `${connection.name || connection.id} · ${connection.provider}${connection.isDefault ? " · default" : ""}`
+              : `${option.label}${option.sublabel ? ` · ${option.sublabel}` : ""}`,
+          };
+        }),
+      ];
+      const select = el("select", "lw-select");
+      for (const option of fallbackOptions) select.appendChild(new Option(option.label, option.value));
+      select.value = draft.jev.connectionId ?? "";
+      select.setAttribute("aria-label", "Decision connection");
+      select.addEventListener("change", () => change(select.value));
+      slot.replaceChildren(select);
+    };
+    if (ctx.components?.mountSelect) {
+      queueMount(() => ctx.components.mountSelect(slot, {
+        value: draft.jev.connectionId ?? "",
+        options: organizedOptions,
+        placeholder: defaultLabel,
+        searchPlaceholder: "Search Decision connections…",
+        emptyMessage: state?.decisionConnectionError || "No Decision connections found.",
+        clearable: true,
+        clearLabel: defaultLabel,
+        ariaLabel: "Decision connection",
+        onChange: change,
+      }), fallback);
+    } else {
+      fallback();
+    }
+    return field("Decision connection", slot, "Manage providers and API keys in Lumiverse’s Decision connections.");
   }
 
   function decisionModelField(): HTMLElement {
@@ -1094,6 +1319,7 @@ export function setup(ctx: SpindleFrontendContext) {
       switchField("Character", draft.jev.includeCharacter, (includeCharacter) => mutateJev({ includeCharacter })),
       switchField("User persona", draft.jev.includeUserPersona, (includeUserPersona) => mutateJev({ includeUserPersona })),
       switchField("Activated World Info", draft.jev.includeWorldInfoEntries, (includeWorldInfoEntries) => mutateJev({ includeWorldInfoEntries })),
+      switchField("Long-term chat memories", draft.jev.includeChatMemories, (includeChatMemories) => mutateJev({ includeChatMemories })),
     );
     context.append(contextRows);
     body.append(context);
@@ -2160,6 +2386,12 @@ export function setup(ctx: SpindleFrontendContext) {
       switchField("User persona", draft.includeUserPersona, (includeUserPersona) => mutate({ includeUserPersona })),
       switchField("Activated World Info", draft.includeWorldInfoEntries, (includeWorldInfoEntries) => mutate({ includeWorldInfoEntries })),
       switchField(
+        "Long-term chat memories",
+        draft.includeChatMemories,
+        (includeChatMemories) => mutate({ includeChatMemories }),
+        "Includes semantically recalled past conversation chunks when Lumiverse chat vectorization is enabled.",
+      ),
+      switchField(
         "Scene state ledger",
         draft.injectWorldStateToDirector,
         (injectWorldStateToDirector) => mutate({ injectWorldStateToDirector }),
@@ -3110,6 +3342,63 @@ export function setup(ctx: SpindleFrontendContext) {
     const chatId = rawId === null ? null : (typeof rawId === "string" && rawId.trim() ? rawId.trim() : activeChat(ctx).chatId);
     send({ type: "refresh_state", chatId });
   }));
+  cleanups.push(ctx.events.on("USER_LOGGED_OUT", () => {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    if (chatNotesSaveTimer) { clearTimeout(chatNotesSaveTimer); chatNotesSaveTimer = null; }
+    if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
+    queue.reset();
+    saveState = "saved";
+    notice = null;
+    state = null;
+    draft = normalizeFrontendSettings(DEFAULT_SETTINGS);
+    chatNotesDraft = { ...DEFAULT_CHAT_NOTES };
+    testPending = false;
+    jevTestPending = false;
+    decisionModels = [];
+    decisionModelError = null;
+    decisionModelsPending = false;
+    decisionCatalogSignature = null;
+    pendingDecisionCatalogRequestId = null;
+    llmOrgSnapshot = null;
+    decisionOrgSnapshot = null;
+    pendingWorldReset = false;
+    editingActorId = null;
+    worldSectionOpen.clear();
+    livePhase = null;
+    if (livePhasePillEl) { try { livePhasePillEl.remove(); } catch { /* noop */ } livePhasePillEl = null; }
+    drawer.setBadge(null);
+    render();
+  }));
+
+  const connectionOrg = ctx.connections?.organization;
+  if ((ctx.host?.capabilities?.["connection-organization-v1"] ?? 0) >= 1 && typeof connectionOrg?.watch === "function") {
+    const applyOrgSnapshot = (kind: "llm" | "decision", snapshot: SpindleConnectionOrganizationSnapshot) => {
+      if (kind === "llm") {
+        if (llmOrgSnapshot?.revision === snapshot.revision) return;
+        llmOrgSnapshot = snapshot;
+      } else {
+        if (decisionOrgSnapshot?.revision === snapshot.revision) return;
+        decisionOrgSnapshot = snapshot;
+      }
+      if (state && (!drawer.root.contains(document.activeElement) || !document.activeElement?.matches("input,textarea,select,[role=combobox]"))) {
+        render();
+      }
+    };
+    try {
+      cleanups.push(connectionOrg.watch(
+        { kind: "llm" },
+        (snapshot) => applyOrgSnapshot("llm", snapshot),
+        () => {},
+      ));
+      cleanups.push(connectionOrg.watch(
+        { kind: "decision" },
+        (snapshot) => applyOrgSnapshot("decision", snapshot),
+        () => {},
+      ));
+    } catch {
+      // Older or restricted hosts fall back to flat provider grouping.
+    }
+  }
   send({ type: "ready" }); render();
   return () => {
     if (saveTimer) clearTimeout(saveTimer);

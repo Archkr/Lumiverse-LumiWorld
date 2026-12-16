@@ -56,8 +56,8 @@ Prompt previews, including LumiCache’s automatic health checks, skip the Direc
 | **Cadence & Command Palette** | Run every N turns, force the next reply on demand, or trigger quick actions from Lumiverse's Command Palette (`Cmd/Ctrl+K`). |
 | **Your choice of model** | Uses a saved Lumiverse connection with an optional model override (plus an optional strong target for Jev routing). |
 | **Selective triggers** | Runs before new replies, continuations, regenerations, swipes, and impersonations only when selected, forwarding rejected swipes and regeneration feedback automatically. |
-| **Context controls** | Includes recent chat history plus optional character, persona, Scene State, and parallel-fetched activated World Info context. |
-| **Three-view drawer** | **Director**, **World**, and **Jev** views inside one tab, with live progress indicators and a recent Director turn history viewer. |
+| **Context controls** | Includes recent chat history plus optional character, persona, Scene State, long-term chat memories, and parallel-fetched activated World Info context. |
+| **Three-view drawer** | **World**, **Director**, and **Jev** views inside one tab with a searchable multi-page built-in Guide, folder-organized connection pickers, live progress indicators, and a recent Director turn history viewer. |
 | **Automatic saving** | Saves edits as you make them and retains the draft for retry if a save fails. |
 | **Inspectable output** | Attributes the injected block as **LumiWorld Director** at its exact inserted index in Prompt Breakdown. |
 | **Graceful failure & cancellation** | Continues normal generation if the Director fails or times out, and aborts in-flight calls immediately if you stop a generation. |
@@ -150,7 +150,7 @@ There are **36 entries in the Decisions list**: 34 possible Jev questions and 2 
 
 ### What Jev can see
 
-Jev receives recent chat turns up to its **History messages** limit, the derived scene state when available, and your Director notes. Its separate **Include in Jev state** switches control the active Character, User persona, and Activated World Info summaries. Jev does **not** receive the full assembled main-model prompt or your Director prompt preset. When verifying, it also receives the Director's draft note. The **State cap (chars)** may shorten any of these fields.
+Jev receives recent chat turns up to its **History messages** limit, the derived scene state when available, and your Director notes. Its separate **Include in Jev state** switches control the active Character, User persona, Activated World Info, and Long-term chat memories summaries. Jev does **not** receive the full assembled main-model prompt or your Director prompt preset. When verifying, it also receives the Director's draft note. The **State cap (chars)** may shorten any of these fields.
 
 The Director has separate context switches and a separate history limit. Turning a source off for Jev does not turn it off for the Director. When a Jev context switch is off, Jev's filter preserves that source for the Director rather than making a decision about unseen context.
 The latest marked player chat action is kept separately for the Director and Jev verification. LumiWorld uses only marked chat history for user messages in those calls; unmarked user prompt blocks, including author notes, remain in Lumiverse's main prompt but are not forwarded to the Director or Jev.
@@ -264,7 +264,7 @@ For example, Jev might return **Pacing control: tighten, confidence 0.82** and *
 
 To check the actual chat flow, compare that Jev record with the generation's **Prompt Breakdown**. The breakdown shows the resulting **LumiWorld Director** system block when one was added; it does not show a separate Jev block. A successful Jev smoke test alone cannot show whether a decision reached the Director.
 
-See [Lumiverse’s Decision connection setup](https://lumiverse.chat/guides/connections/decisions/) for provider configuration. Lumiverse manages credentials and endpoints; LumiWorld never receives or stores them. Built-in Decision providers are TypeSafe and OpenRouter. Jev is an external service: when enabled, the selected projected state and, during verification, the draft Director note go to the provider behind the selected connection. Unsupported model protocols cannot be used; models with unverified compatibility can be entered and tested.
+See [Lumiverse’s Decision connection setup](https://lumiverse.chat/guides/connections/decisions/) for provider configuration. Lumiverse manages credentials and endpoints; LumiWorld never receives or stores them. Built-in Decision providers are OpenRouter, NanoGPT, TypeSafe, and Inception (Mercury Decide). Jev is an external service: when enabled, the selected projected state and, during verification, the draft Director note go to the provider behind the selected connection. Unsupported model protocols cannot be used; models with unverified compatibility can be entered and tested.
 
 ### When the scene state advances
 
@@ -307,6 +307,7 @@ LumiWorld adds one drawer tab, **LumiWorld** (with a built-in native **Guide**),
 | Character | On | Adds the active character’s context when available. |
 | User persona | On | Adds the active persona’s context when available. |
 | Activated World Info | Off | Adds activated World Info entries, rather than entire World Books. |
+| Long-term chat memories | Off | Adds semantically recalled past conversation chunks via Lumiverse chat memory when chat vectorization is enabled. |
 | Director notes | Empty | Sends extra guidance as a separate system message to the Director. Supports `{{user}}` and `{{char}}`. |
 
 Context switches control what LumiWorld adds to the Director’s input. They do not remove context already present in the main model’s prompt. Jev has its own Character, User persona, and Activated World Info switches in the Jev view. If a Jev switch is off, its context filter preserves that source for the Director.
@@ -416,7 +417,7 @@ If another Director call is already running for the same user and chat, a duplic
 | `interceptor` | Inspect the generation context and inject the Director system block. |
 | `generation` | List saved connections and make Director calls. |
 | `decisions` | Inspect saved Decision connections/models and evaluate Jev questions through the host. Only needed when Jev is enabled. |
-| `chats` | Resolve the chat’s character when routing information is needed. |
+| `chats` | Resolve the chat’s character and optionally read long-term chat memories when opted in. |
 | `characters` | Read character context and identity. |
 | `personas` | Read persona context and identity. |
 | `world_books` | Read activated World Info metadata and entry content. |

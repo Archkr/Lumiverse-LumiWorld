@@ -1412,4 +1412,145 @@ describe("v0.6 World tab, per-chat notes, injection controls, and Jev presets", 
     expect(harness.root.querySelector<HTMLElement>("[data-lw-header-status]")?.textContent).toBe("Turn 1 · 1 checkpoint");
     harness.destroy();
   });
+
+  test("registers multi-page guide, gates backdrop-filter for Liquid Glass, watches connection organization, and cleans up on USER_LOGGED_OUT", () => {
+    instantTimers();
+    const root = document.createElement("div");
+    const composerAbove = document.createElement("div");
+    document.body.append(root, composerAbove);
+    const sent: FrontendToBackend[] = [];
+    let onBackendMessage: ((payload: unknown) => void) | null = null;
+    const eventListeners = new Map<string, Array<(payload: unknown) => void>>();
+    const selectMounts: Array<{ ariaLabel?: string; options: any[] }> = [];
+    const orgWatchers = new Map<string, (snapshot: any) => void>();
+    const orgUnsubs: string[] = [];
+    let injectedCss = "";
+    let drawerOptions: Record<string, any> = {};
+    const badges: Array<string | null> = [];
+
+    const ctx: any = {
+      host: { capabilities: { "connection-organization-v1": 1 } },
+      getActiveChat: () => ({ chatId: "chat-1", characterId: null }),
+      sendToBackend: (message: FrontendToBackend) => { sent.push(message); },
+      onBackendMessage: (handler: (payload: unknown) => void) => { onBackendMessage = handler; return () => {}; },
+      events: {
+        on: (event: string, handler: (payload: unknown) => void) => {
+          const list = eventListeners.get(event) ?? [];
+          list.push(handler);
+          eventListeners.set(event, list);
+          return () => {};
+        },
+      },
+      dom: { addStyle: (css: string) => { injectedCss = css; return () => {}; } },
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+      connections: {
+        organization: {
+          watch: ({ kind }: { kind: string }, handler: (snapshot: any) => void) => {
+            orgWatchers.set(kind, handler);
+            return () => { orgUnsubs.push(kind); };
+          },
+        },
+      },
+      ui: {
+        mount: (slot: string) => (slot === "chat_composer_above" ? composerAbove : null),
+        registerDrawerTab: (options: Record<string, any>) => {
+          drawerOptions = options;
+          return { root, setBadge: (value: string | null) => badges.push(value), destroy: () => {} };
+        },
+      },
+      components: {
+        mountSwitch: (host: HTMLElement, options: { checked: boolean; ariaLabel: string; onChange: (value: boolean) => void }) => {
+          const input = document.createElement("input");
+          input.type = "checkbox";
+          input.checked = options.checked;
+          input.setAttribute("aria-label", options.ariaLabel);
+          input.addEventListener("change", () => options.onChange(input.checked));
+          host.replaceChildren(input);
+          return { destroy: () => {} };
+        },
+        mountSelect: (host: HTMLElement, options: { value: string; ariaLabel?: string; options: any[]; onChange: (v: string) => void }) => {
+          selectMounts.push({ ariaLabel: options.ariaLabel, options: options.options });
+          const select = document.createElement("select");
+          if (options.ariaLabel) select.setAttribute("aria-label", options.ariaLabel);
+          for (const opt of options.options) select.appendChild(new Option(opt.label, opt.value));
+          select.value = options.value;
+          select.addEventListener("change", () => options.onChange(select.value));
+          host.replaceChildren(select);
+          return { destroy: () => {} };
+        },
+      },
+    };
+
+    const destroy = setupDrawer(ctx);
+    try {
+      // 1. Multi-page guide & glass-gated Liquid Glass CSS.
+      expect(drawerOptions.guide?.pages?.map((p: any) => p.path)).toEqual([
+        "world-state.md", "director.md", "jev.md", "shortcuts.md",
+      ]);
+      expect(injectedCss).toContain("html[data-glass] .lw-tabs");
+      expect(injectedCss).toContain("--lcs-liquid-filter");
+      expect(injectedCss).not.toMatch(/^\.lw-tabs\s*\{[^}]*backdrop-filter/m);
+
+    // 2. Push state + organization snapshots for LLM and Decision folders.
+    onBackendMessage!({
+      type: "state",
+      state: makeState({
+        settings: settings({ enabled: true, connectionId: "conn-1", jev: { ...DEFAULT_SETTINGS.jev, enabled: true } }),
+        connections: [
+          { id: "conn-1", name: "Director A", provider: "openai", model: "gpt-4o", isDefault: true, hasApiKey: true },
+          { id: "conn-2", name: "Director B", provider: "anthropic", model: "claude", isDefault: false, hasApiKey: true },
+        ],
+        decisionConnections: [
+          { id: "decision-1", name: "Fast Jev", provider: "inception", model: "mercury-decide", isDefault: true, hasApiKey: true },
+        ],
+        livePhase: { chatId: "chat-1", stage: "directing", detail: "Drafting note…", startedAt: Date.now() },
+      }),
+    });
+    expect(composerAbove.querySelector("[data-lw-phase-pill]")).not.toBeNull();
+
+    selectMounts.length = 0;
+    orgWatchers.get("llm")?.({
+      kind: "llm", revision: "llm-r1", connections: [], recentConnectionIds: [],
+      folders: [{ id: "f1", name: "Story Models", connectionIds: ["conn-2", "conn-1"] }],
+    });
+    orgWatchers.get("decision")?.({
+      kind: "decision", revision: "dec-r1", connections: [], recentConnectionIds: [],
+      folders: [{ id: "f2", name: "Decision Folder", connectionIds: ["decision-1"] }],
+    });
+
+    const llmSelect = selectMounts.filter((m) => m.ariaLabel === "Director connection").at(-1);
+    const decSelect = selectMounts.filter((m) => m.ariaLabel === "Decision connection").at(-1);
+    expect(llmSelect?.options.map((o) => [o.value, o.group])).toEqual([
+      ["conn-2", "Story Models"],
+      ["conn-1", "Story Models"],
+    ]);
+    expect(decSelect?.options.map((o) => [o.value, o.group])).toEqual([
+      ["decision-1", "Decision Folder"],
+    ]);
+
+    // 3. Toggle Long-term chat memories in Director context.
+    root.querySelector<HTMLButtonElement>("#lw-tab-director")!.click();
+    const memoriesSwitch = root.querySelector<HTMLInputElement>('[data-lw-view="director"] input[aria-label="Long-term chat memories"]')!;
+    expect(memoriesSwitch.checked).toBe(false);
+    memoriesSwitch.checked = true;
+    memoriesSwitch.dispatchEvent(new dom.window.Event("change"));
+    flushTimers();
+    expect(sent.some((m) => m.type === "save_settings" && m.settings.includeChatMemories === true)).toBe(true);
+
+    // 4. USER_LOGGED_OUT clears live phase pill, badge, and in-memory state synchronously.
+    for (const handler of eventListeners.get("USER_LOGGED_OUT") ?? []) {
+      handler({ userId: "user-1", reason: "logout" });
+    }
+    expect(composerAbove.querySelector("[data-lw-phase-pill]")).toBeNull();
+    expect(badges.at(-1)).toBeNull();
+    expect(root.textContent).toContain("Loading LumiWorld");
+
+      destroy();
+      expect(orgUnsubs.sort()).toEqual(["decision", "llm"]);
+    } finally {
+      (globalThis as any).setTimeout = realSetTimeout;
+      root.remove();
+      composerAbove.remove();
+    }
+  });
 });

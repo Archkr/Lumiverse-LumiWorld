@@ -1584,4 +1584,86 @@ describe("v0.6 cache-friendly injection, World State ledger, per-chat notes, and
       (globalThis as any).spindle.decisions.evaluate = origEval;
     }
   });
+
+  test("fetches long-term chat memories once when enabled, injects them to Director and Jev, and skips them when disabled or Jev skips", async () => {
+    const origGetMemories = (globalThis as any).spindle.chats.getMemories;
+    const origRaw = (globalThis as any).spindle.generate.raw;
+    const origEval = (globalThis as any).spindle.decisions.evaluate;
+    let memoryCalls = 0;
+    const seenDirectorMessages: any[] = [];
+    const seenJevStates: any[] = [];
+    (globalThis as any).spindle.chats.getMemories = async (chatId: string, opts?: { userId?: string }) => {
+      memoryCalls += 1;
+      return {
+        enabled: true,
+        count: 1,
+        formatted: `[Recalled from ${chatId} for ${opts?.userId}] The caretaker hid the observatory key behind the barometer.`,
+        chunks: [],
+      };
+    };
+    (globalThis as any).spindle.generate.raw = async (input: any) => {
+      seenDirectorMessages.push(input.messages);
+      return { content: '{"director_note":"Have the caretaker glance nervously toward the barometer."}' };
+    };
+    (globalThis as any).spindle.decisions.evaluate = async (input: any) => {
+      seenJevStates.push(input.state);
+      const answers: Record<string, any> = {};
+      for (const gateId of Object.keys(input.questions ?? {})) {
+        if (gateId === "smart_trigger") answers[gateId] = { type: "noul", noul: 0.92 };
+        else if (gateId === "context_filter") answers[gateId] = { type: "choice", choice: "history_only", probabilities: { history_only: 0.9 }, confidence: 0.9 };
+        else if (gateId === "player_agency") answers[gateId] = { type: "noul", noul: 0.04 };
+        else answers[gateId] = { type: "choice", choice: "clean", probabilities: { clean: 0.95 }, confidence: 0.95 };
+      }
+      return { model: "jev-test", answers, usage: { input_tokens: 10, output_tokens: 2 } };
+    };
+
+    try {
+      // 1. Both Director and Jev opt into chat memories -> fetched exactly once and preserved past context_filter.
+      stored.set("global/settings.json", {
+        ...baseSettings,
+        includeChatMemories: true,
+        jev: { ...DEFAULT_SETTINGS.jev, enabled: true, connectionId: null, includeChatMemories: true },
+      });
+      await interceptor!(
+        [{ role: "user", content: "I check the study wall.", __isChatHistory: true }],
+        { chatId: "chat-mem-1", userId: "user-v6", generationType: "normal" },
+      );
+      expect(memoryCalls).toBe(1);
+      expect(seenJevStates[0]?.chat_memories).toContain("observatory key behind the barometer");
+      const directorPromptText = JSON.stringify(seenDirectorMessages[0]);
+      expect(directorPromptText).toContain("Chat Memories");
+      expect(directorPromptText).toContain("observatory key behind the barometer");
+
+      // 2. When Jev skips the turn and only Director has includeChatMemories, getMemories is not called at all.
+      memoryCalls = 0;
+      stored.set("global/settings.json", {
+        ...baseSettings,
+        includeChatMemories: true,
+        jev: { ...DEFAULT_SETTINGS.jev, enabled: true, connectionId: null, includeChatMemories: false },
+      });
+      (globalThis as any).spindle.decisions.evaluate = async () => ({
+        model: "jev-test",
+        answers: { smart_trigger: { type: "noul", noul: 0.05 } },
+      });
+      await interceptor!(
+        [{ role: "user", content: "I nod quietly.", __isChatHistory: true }],
+        { chatId: "chat-mem-skip", userId: "user-v6", generationType: "normal" },
+      );
+      expect(memoryCalls).toBe(0);
+    } finally {
+      (globalThis as any).spindle.chats.getMemories = origGetMemories;
+      (globalThis as any).spindle.generate.raw = origRaw;
+      (globalThis as any).spindle.decisions.evaluate = origEval;
+    }
+  });
+
+  test("handles USER_LOGGED_OUT without errors and clears stale fallback user routing", async () => {
+    await messageHandler!({ type: "ready", chatId: "chat-logout" }, "user-logout-test");
+    sent.length = 0;
+    emitEvent("USER_LOGGED_OUT", { userId: "user-logout-test", sessionId: "sess-1", reason: "logout" }, "user-logout-test");
+    // A subsequent CHAT_SWITCHED without an explicit eventUserId should not route to the logged-out user.
+    emitEvent("CHAT_SWITCHED", { chatId: "chat-after-logout" });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sent.length).toBe(0);
+  });
 });

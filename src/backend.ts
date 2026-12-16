@@ -572,6 +572,33 @@ async function resolveCharacter(
   }
 }
 
+async function resolveChatMemories(
+  chatId?: string | null,
+  userId?: string | null,
+): Promise<string | null> {
+  if (!chatId || !permissionHas("chats")) return null;
+  const api = chatsApi();
+  if (!api || typeof api.getMemories !== "function") return null;
+  try {
+    const result = await api.getMemories(chatId, { userId: userId ?? undefined });
+    if (!result || result.enabled === false) return null;
+    if (typeof result.formatted === "string" && result.formatted.trim()) {
+      return result.formatted.trim();
+    }
+    if (Array.isArray(result.chunks) && result.chunks.length > 0) {
+      const joined = result.chunks
+        .map((chunk: { content?: unknown }) => (typeof chunk?.content === "string" ? chunk.content.trim() : ""))
+        .filter(Boolean)
+        .join("\n\n");
+      return joined || null;
+    }
+    return null;
+  } catch (error) {
+    spindle.log.warn(`LumiWorld could not resolve long-term chat memories: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
 async function resolveControllerContextMessages(
   settings: LumiWorldSettings,
   context: unknown,
@@ -852,7 +879,7 @@ interface PreparedController {
   controllerMessages: LlmMessageLike[];
   currentUserMessages: LlmMessageLike[];
   promptSnapshot: ReturnType<typeof formatPromptForController>;
-  /** Persona, character, scene state, and World Info messages resolved for this turn. */
+  /** Persona, character, scene state, chat memories, and World Info messages resolved for this turn. */
   contextMessages: LlmMessageLike[];
   worldDoc: WorldStateDocument;
   worldState: WorldState;
@@ -861,6 +888,10 @@ interface PreparedController {
   chatNotes: ChatNotesState;
   rejectedSwipe: string | null;
   regenFeedback: string | null;
+  worldInfoContext: Awaited<ReturnType<typeof resolveWorldInfoContextMessages>>;
+  worldInfoLoaded: boolean;
+  chatMemories: string | null;
+  chatMemoriesLoaded: boolean;
   worldInfoDiagnostics: WorldInfoContextDiagnostics;
   turnContext: Parameters<typeof planGates>[2];
   stateContext: Parameters<typeof import("./jev").buildJevState>[0];
@@ -891,11 +922,23 @@ async function prepareController(
   /** False for the gate phase: the assembled prompt is not needed yet, and the
    *  World Info lookup is the most expensive part of preparation. */
   preserveWorldInfo = true,
-  preloaded?: { worldDoc?: WorldStateDocument; chatNotes?: ChatNotesState },
+  preloaded?: {
+    worldDoc?: WorldStateDocument;
+    chatNotes?: ChatNotesState;
+    preserveMemories?: boolean;
+    chatMemories?: string | null;
+    worldInfoContext?: Awaited<ReturnType<typeof resolveWorldInfoContextMessages>>;
+  },
 ): Promise<PreparedController> {
+  const preserveMemories = preloaded?.preserveMemories ?? preserveWorldInfo;
+  const includeDirectorMemories = preserveMemories && settings.includeChatMemories;
+  const includeJevMemories = preserveMemories && settings.jev.enabled && settings.jev.includeChatMemories;
+  const shouldFetchMemories = (includeDirectorMemories || includeJevMemories) && preloaded?.chatMemories === undefined;
+
   const identityPromise = Promise.all([
     resolvePersona(context, userId),
     resolveCharacter(context, chatId, userId),
+    shouldFetchMemories ? resolveChatMemories(chatId, userId) : Promise.resolve(preloaded?.chatMemories ?? null),
   ]);
   const worldDoc = preloaded?.worldDoc ?? await loadWorldStateDocument(
     storageApi(), chatId ?? "", userId, settings.worldStateEnabled,
@@ -905,7 +948,8 @@ async function prepareController(
     generationType,
     excludeMessageId: extractExcludeMessageId(context),
   });
-  const [persona, character] = await identityPromise;
+  const [persona, character, chatMemories] = await identityPromise;
+  const chatMemoriesLoaded = shouldFetchMemories || preloaded?.chatMemories !== undefined;
   const identity = makeIdentity(persona, character);
   const includesCharacter = settings.includeCharacter && !!character;
   const includesPersona = settings.includeUserPersona && !!persona;
@@ -921,6 +965,7 @@ async function prepareController(
     includesPersona && persona ? makeControllerContextMessage("User Persona", formatPersonaContext(persona, identity)) : null,
     includesCharacter && character ? makeControllerContextMessage("Character", formatCharacterContext(character, identity)) : null,
     includeSceneStateInDirector ? makeControllerContextMessage("Scene State", worldStateText) : null,
+    includeDirectorMemories && chatMemories ? makeControllerContextMessage("Chat Memories", chatMemories) : null,
   ].filter((message): message is LlmMessageLike => !!message);
   const jevContextMessages = [
     jevIncludesPersona && persona ? makeControllerContextMessage("User Persona", formatPersonaContext(persona, identity)) : null,
@@ -930,7 +975,8 @@ async function prepareController(
   const worldBooks = worldBooksApi();
   const includeDirectorWorldInfo = preserveWorldInfo && settings.includeWorldInfoEntries;
   const includeJevWorldInfo = preserveWorldInfo && settings.jev.enabled && settings.jev.includeWorldInfoEntries;
-  const worldInfoContext = await resolveWorldInfoContextMessages({
+  const worldInfoLoaded = Boolean(preloaded?.worldInfoContext || includeDirectorWorldInfo || includeJevWorldInfo);
+  const worldInfoContext = preloaded?.worldInfoContext ?? await resolveWorldInfoContextMessages({
     // Fetch only when Jev or the Director has opted into activated lore.
     messages: messages as LlmMessageLike[],
     settings: { ...settings, includeWorldInfoEntries: includeDirectorWorldInfo || includeJevWorldInfo },
@@ -979,6 +1025,10 @@ async function prepareController(
     chatNotes,
     rejectedSwipe,
     regenFeedback,
+    worldInfoContext,
+    worldInfoLoaded,
+    chatMemories,
+    chatMemoriesLoaded,
     worldInfoDiagnostics: worldInfoContext.diagnostics,
     turnContext: {
       hasHistory: jevHistory.length > 0,
@@ -999,6 +1049,7 @@ async function prepareController(
       personaSummary: contextMessageSummary(jevContextMessages, "User Persona"),
       characterSummary: contextMessageSummary(jevContextMessages, "Character"),
       worldInfoSummary: includeJevWorldInfo ? summaryOfMessages(worldInfoContext.messages, 6000) : null,
+      chatMemoriesSummary: includeJevMemories ? chatMemories : null,
       directorNotes: combinedJevNotes,
       rejectedSwipe,
       regenFeedback,
@@ -1026,6 +1077,7 @@ function applyContextFilter(
     "User Persona": decision ? decision.keepPersona : true,
     "Character": decision ? decision.keepCharacter : true,
     "Scene State": true,
+    "Chat Memories": true,
   };
   const contextMessages = base.contextMessages.filter((message) => {
     const label = typeof message[CONTROLLER_CONTEXT_LABEL_KEY] === "string"
@@ -1344,12 +1396,12 @@ async function handleInterceptor(
     const jevRun = await prepareJev(settings, userId);
 
     /* ---------------- Phase A: one batched gate request ---------------- */
-    // Fetch lore in phase A only when Jev's own switch includes it. Otherwise
-    // the Director fetch can wait until after Jev has chosen its context filter.
+    // Fetch lore/memories in phase A only when Jev's own switches include them.
+    // Otherwise the Director fetch can wait until after Jev decides whether to run.
     prepared = await prepareController(
       settings, messages, context, chatId, userId, generationType,
       jevRun.enabled && settings.jev.includeWorldInfoEntries,
-      { chatNotes },
+      { chatNotes, preserveMemories: jevRun.enabled && settings.jev.includeChatMemories },
     );
     worldDoc = prepared.worldDoc;
     worldState = prepared.worldState;
@@ -1415,15 +1467,24 @@ async function handleInterceptor(
     };
     const keepWorldInfo = settings.includeWorldInfoEntries && (!filterDecision || filterDecision.keepWorldInfo);
 
-    // Resolve Director-only lore after filtering; reuse phase-A lore when Jev
-    // already fetched the same activated entries.
-    if (keepWorldInfo && !(jevRun.enabled && settings.jev.includeWorldInfoEntries)) {
-      const withWorldInfo = await prepareController(
-        settings, messages, context, chatId, userId, generationType, true,
-        { worldDoc, chatNotes },
+    // Resolve Director-only lore/memories after filtering; reuse phase-A
+    // results when Jev already fetched them so neither is queried twice.
+    const needsWorldInfoFetch = keepWorldInfo && !prepared.worldInfoLoaded;
+    const needsMemoriesFetch = settings.includeChatMemories && !prepared.chatMemoriesLoaded;
+    if (needsWorldInfoFetch || needsMemoriesFetch) {
+      const withDeferredContext = await prepareController(
+        settings, messages, context, chatId, userId, generationType,
+        keepWorldInfo || (jevRun.enabled && settings.jev.includeWorldInfoEntries),
+        {
+          worldDoc,
+          chatNotes,
+          preserveMemories: settings.includeChatMemories || (jevRun.enabled && settings.jev.includeChatMemories),
+          chatMemories: prepared.chatMemoriesLoaded ? prepared.chatMemories : undefined,
+          worldInfoContext: prepared.worldInfoLoaded ? prepared.worldInfoContext : undefined,
+        },
       );
-      worldInfoDiagnostics = withWorldInfo.worldInfoDiagnostics;
-      prepared = withWorldInfo;
+      worldInfoDiagnostics = withDeferredContext.worldInfoDiagnostics;
+      prepared = withDeferredContext;
     }
 
     const compactHistory = wantsContextCompaction(gateRecords);
@@ -2200,6 +2261,13 @@ async function runBackgroundSpatialSync(options: {
   activeUserChats.set(userId, chatId);
   rememberChatUser(chatId, userId);
   void pushState(userId, chatId);
+});
+
+(spindle as any).on?.("USER_LOGGED_OUT", (payload: unknown, eventUserId?: string) => {
+  const loggedOutUserId = extractContextUserId(payload)
+    ?? (typeof eventUserId === "string" && eventUserId.trim() ? eventUserId.trim() : null);
+  if (!loggedOutUserId) return;
+  if (lastFrontendUserId === loggedOutUserId) lastFrontendUserId = null;
 });
 
 /* ------------------------------------------------------------------ *

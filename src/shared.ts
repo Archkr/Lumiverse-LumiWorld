@@ -121,6 +121,7 @@ export interface LumiWorldSettings {
   maxInputChars: number;
   historyMessageLimit: number;
   includeWorldInfoEntries: boolean;
+  includeChatMemories: boolean;
   includeUserPersona: boolean;
   includeCharacter: boolean;
   generationTypes: LumiWorldGenerationType[];
@@ -173,6 +174,7 @@ export interface JevSettings {
   includeCharacter: boolean;
   includeUserPersona: boolean;
   includeWorldInfoEntries: boolean;
+  includeChatMemories: boolean;
   /** Blank uses the selected Decision connection's saved model. */
   model: string;
   timeoutMs: number;
@@ -192,6 +194,7 @@ export const DEFAULT_JEV_SETTINGS: JevSettings = {
   includeCharacter: true,
   includeUserPersona: true,
   includeWorldInfoEntries: false,
+  includeChatMemories: false,
   model: "",
   timeoutMs: DEFAULT_JEV_TIMEOUT_MS,
   maxStateChars: DEFAULT_JEV_STATE_CHARS,
@@ -668,6 +671,7 @@ export const DEFAULT_SETTINGS: LumiWorldSettings = {
   maxInputChars: 60000,
   historyMessageLimit: DEFAULT_HISTORY_MESSAGE_LIMIT,
   includeWorldInfoEntries: false,
+  includeChatMemories: false,
   includeUserPersona: true,
   includeCharacter: true,
   generationTypes: [...VISIBLE_GENERATION_TYPES],
@@ -768,6 +772,7 @@ export function normalizeJevSettings(
     includeCharacter: typeof obj.includeCharacter === "boolean" ? obj.includeCharacter : legacyContext.includeCharacter,
     includeUserPersona: typeof obj.includeUserPersona === "boolean" ? obj.includeUserPersona : legacyContext.includeUserPersona,
     includeWorldInfoEntries: typeof obj.includeWorldInfoEntries === "boolean" ? obj.includeWorldInfoEntries : legacyContext.includeWorldInfoEntries,
+    includeChatMemories: typeof obj.includeChatMemories === "boolean" ? obj.includeChatMemories : DEFAULT_JEV_SETTINGS.includeChatMemories,
     model: legacyProviderSettings ? "" : cleanString(obj.model),
     timeoutMs: integerInRange(obj.timeoutMs, DEFAULT_JEV_SETTINGS.timeoutMs, MIN_JEV_TIMEOUT_MS, MAX_JEV_TIMEOUT_MS),
     maxStateChars: integerInRange(obj.maxStateChars, DEFAULT_JEV_SETTINGS.maxStateChars, MIN_JEV_STATE_CHARS, MAX_JEV_STATE_CHARS),
@@ -982,6 +987,7 @@ export function summarizeJevDiagnostics(diagnostics: JevTurnDiagnostics | null |
 export function normalizeSettings(value: unknown): LumiWorldSettings {
   const obj = asRecord(value);
   const includeWorldInfoEntries = typeof obj.includeWorldInfoEntries === "boolean" ? obj.includeWorldInfoEntries : DEFAULT_SETTINGS.includeWorldInfoEntries;
+  const includeChatMemories = typeof obj.includeChatMemories === "boolean" ? obj.includeChatMemories : DEFAULT_SETTINGS.includeChatMemories;
   const includeUserPersona = typeof obj.includeUserPersona === "boolean" ? obj.includeUserPersona : DEFAULT_SETTINGS.includeUserPersona;
   const includeCharacter = typeof obj.includeCharacter === "boolean" ? obj.includeCharacter : DEFAULT_SETTINGS.includeCharacter;
   const storedSystemTemplate = cleanString(obj.systemTemplate, DEFAULT_SYSTEM_TEMPLATE);
@@ -1061,6 +1067,7 @@ export function normalizeSettings(value: unknown): LumiWorldSettings {
     maxInputChars: integerInRange(obj.maxInputChars, DEFAULT_SETTINGS.maxInputChars, 4000, 500000),
     historyMessageLimit: integerInRange(obj.historyMessageLimit, DEFAULT_SETTINGS.historyMessageLimit, 0, MAX_CHAT_HISTORY_MESSAGES),
     includeWorldInfoEntries,
+    includeChatMemories,
     includeUserPersona,
     includeCharacter,
     generationTypes: normalizeGenerationTypes(obj.generationTypes),

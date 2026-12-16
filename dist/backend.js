@@ -37,6 +37,7 @@ var DEFAULT_JEV_SETTINGS = {
   includeCharacter: true,
   includeUserPersona: true,
   includeWorldInfoEntries: false,
+  includeChatMemories: false,
   model: "",
   timeoutMs: DEFAULT_JEV_TIMEOUT_MS,
   maxStateChars: DEFAULT_JEV_STATE_CHARS,
@@ -198,6 +199,7 @@ var DEFAULT_SETTINGS = {
   maxInputChars: 60000,
   historyMessageLimit: DEFAULT_HISTORY_MESSAGE_LIMIT,
   includeWorldInfoEntries: false,
+  includeChatMemories: false,
   includeUserPersona: true,
   includeCharacter: true,
   generationTypes: [...VISIBLE_GENERATION_TYPES],
@@ -293,6 +295,7 @@ function normalizeJevSettings(value, legacyContext = DEFAULT_SETTINGS) {
     includeCharacter: typeof obj.includeCharacter === "boolean" ? obj.includeCharacter : legacyContext.includeCharacter,
     includeUserPersona: typeof obj.includeUserPersona === "boolean" ? obj.includeUserPersona : legacyContext.includeUserPersona,
     includeWorldInfoEntries: typeof obj.includeWorldInfoEntries === "boolean" ? obj.includeWorldInfoEntries : legacyContext.includeWorldInfoEntries,
+    includeChatMemories: typeof obj.includeChatMemories === "boolean" ? obj.includeChatMemories : DEFAULT_JEV_SETTINGS.includeChatMemories,
     model: legacyProviderSettings ? "" : cleanString(obj.model),
     timeoutMs: integerInRange(obj.timeoutMs, DEFAULT_JEV_SETTINGS.timeoutMs, MIN_JEV_TIMEOUT_MS, MAX_JEV_TIMEOUT_MS),
     maxStateChars: integerInRange(obj.maxStateChars, DEFAULT_JEV_SETTINGS.maxStateChars, MIN_JEV_STATE_CHARS, MAX_JEV_STATE_CHARS),
@@ -485,6 +488,7 @@ function makeJevDiagnostics(patch = {}) {
 function normalizeSettings(value) {
   const obj = asRecord(value);
   const includeWorldInfoEntries = typeof obj.includeWorldInfoEntries === "boolean" ? obj.includeWorldInfoEntries : DEFAULT_SETTINGS.includeWorldInfoEntries;
+  const includeChatMemories = typeof obj.includeChatMemories === "boolean" ? obj.includeChatMemories : DEFAULT_SETTINGS.includeChatMemories;
   const includeUserPersona = typeof obj.includeUserPersona === "boolean" ? obj.includeUserPersona : DEFAULT_SETTINGS.includeUserPersona;
   const includeCharacter = typeof obj.includeCharacter === "boolean" ? obj.includeCharacter : DEFAULT_SETTINGS.includeCharacter;
   const storedSystemTemplate = cleanString(obj.systemTemplate, DEFAULT_SYSTEM_TEMPLATE);
@@ -540,6 +544,7 @@ function normalizeSettings(value) {
     maxInputChars: integerInRange(obj.maxInputChars, DEFAULT_SETTINGS.maxInputChars, 4000, 500000),
     historyMessageLimit: integerInRange(obj.historyMessageLimit, DEFAULT_SETTINGS.historyMessageLimit, 0, MAX_CHAT_HISTORY_MESSAGES),
     includeWorldInfoEntries,
+    includeChatMemories,
     includeUserPersona,
     includeCharacter,
     generationTypes: normalizeGenerationTypes(obj.generationTypes),
@@ -2496,6 +2501,7 @@ var STATE_FIELD_SHARES = [
   { key: "latest_player_action", share: 0.12, min: 120 },
   { key: "character", share: 0.16, min: 200 },
   { key: "world_info", share: 0.18, min: 200 },
+  { key: "chat_memories", share: 0.12, min: 140 },
   { key: "user_persona", share: 0.08, min: 120 },
   { key: "scene_state", share: 0.12, min: 120 },
   { key: "director_notes", share: 0.06, min: 80 },
@@ -2518,6 +2524,7 @@ function buildJevState(context, worldStateContext) {
   addOptional("character", context.characterSummary);
   addOptional("latest_player_action", context.latestPlayerAction);
   addOptional("world_info", context.worldInfoSummary);
+  addOptional("chat_memories", context.chatMemoriesSummary);
   addOptional("user_persona", context.personaSummary);
   addOptional("scene_state", typeof worldStateContext === "string" ? worldStateContext : undefined);
   addOptional("director_notes", context.directorNotes);
@@ -2566,7 +2573,7 @@ function buildJevState(context, worldStateContext) {
     chars = JSON.stringify(state).length;
   }
   if (chars > cap) {
-    for (const key of ["rejected_swipe", "regen_feedback", "director_notes", "scene_state", "user_persona", "world_info", "character", "draft_directive", "latest_player_action"]) {
+    for (const key of ["rejected_swipe", "regen_feedback", "director_notes", "scene_state", "chat_memories", "user_persona", "world_info", "character", "draft_directive", "latest_player_action"]) {
       if (chars <= cap)
         break;
       if (!(key in state))
@@ -4089,6 +4096,31 @@ async function resolveCharacter(context, chatId, userId) {
     return null;
   }
 }
+async function resolveChatMemories(chatId, userId) {
+  if (!chatId || !permissionHas("chats"))
+    return null;
+  const api = chatsApi();
+  if (!api || typeof api.getMemories !== "function")
+    return null;
+  try {
+    const result = await api.getMemories(chatId, { userId: userId ?? undefined });
+    if (!result || result.enabled === false)
+      return null;
+    if (typeof result.formatted === "string" && result.formatted.trim()) {
+      return result.formatted.trim();
+    }
+    if (Array.isArray(result.chunks) && result.chunks.length > 0) {
+      const joined = result.chunks.map((chunk) => typeof chunk?.content === "string" ? chunk.content.trim() : "").filter(Boolean).join(`
+
+`);
+      return joined || null;
+    }
+    return null;
+  } catch (error) {
+    spindle.log.warn(`LumiWorld could not resolve long-term chat memories: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
 function decisionConnectionOption(profile) {
   return {
     id: profile.id,
@@ -4321,9 +4353,14 @@ function combineDirectorNotesForJev(settings, chatNotes, identity) {
 `) : null;
 }
 async function prepareController(settings, messages, context, chatId, userId, generationType, preserveWorldInfo = true, preloaded) {
+  const preserveMemories = preloaded?.preserveMemories ?? preserveWorldInfo;
+  const includeDirectorMemories = preserveMemories && settings.includeChatMemories;
+  const includeJevMemories = preserveMemories && settings.jev.enabled && settings.jev.includeChatMemories;
+  const shouldFetchMemories = (includeDirectorMemories || includeJevMemories) && preloaded?.chatMemories === undefined;
   const identityPromise = Promise.all([
     resolvePersona(context, userId),
-    resolveCharacter(context, chatId, userId)
+    resolveCharacter(context, chatId, userId),
+    shouldFetchMemories ? resolveChatMemories(chatId, userId) : Promise.resolve(preloaded?.chatMemories ?? null)
   ]);
   const worldDoc = preloaded?.worldDoc ?? await loadWorldStateDocument(storageApi(), chatId ?? "", userId, settings.worldStateEnabled);
   const chatNotes = preloaded?.chatNotes ?? await loadChatNotes(chatId, userId);
@@ -4331,7 +4368,8 @@ async function prepareController(settings, messages, context, chatId, userId, ge
     generationType,
     excludeMessageId: extractExcludeMessageId(context)
   });
-  const [persona, character] = await identityPromise;
+  const [persona, character, chatMemories] = await identityPromise;
+  const chatMemoriesLoaded = shouldFetchMemories || preloaded?.chatMemories !== undefined;
   const identity = makeIdentity(persona, character);
   const includesCharacter = settings.includeCharacter && !!character;
   const includesPersona = settings.includeUserPersona && !!persona;
@@ -4345,7 +4383,8 @@ async function prepareController(settings, messages, context, chatId, userId, ge
   const contextMessages = [
     includesPersona && persona ? makeControllerContextMessage("User Persona", formatPersonaContext(persona, identity)) : null,
     includesCharacter && character ? makeControllerContextMessage("Character", formatCharacterContext(character, identity)) : null,
-    includeSceneStateInDirector ? makeControllerContextMessage("Scene State", worldStateText) : null
+    includeSceneStateInDirector ? makeControllerContextMessage("Scene State", worldStateText) : null,
+    includeDirectorMemories && chatMemories ? makeControllerContextMessage("Chat Memories", chatMemories) : null
   ].filter((message) => !!message);
   const jevContextMessages = [
     jevIncludesPersona && persona ? makeControllerContextMessage("User Persona", formatPersonaContext(persona, identity)) : null,
@@ -4354,7 +4393,8 @@ async function prepareController(settings, messages, context, chatId, userId, ge
   const worldBooks = worldBooksApi();
   const includeDirectorWorldInfo = preserveWorldInfo && settings.includeWorldInfoEntries;
   const includeJevWorldInfo = preserveWorldInfo && settings.jev.enabled && settings.jev.includeWorldInfoEntries;
-  const worldInfoContext = await resolveWorldInfoContextMessages({
+  const worldInfoLoaded = Boolean(preloaded?.worldInfoContext || includeDirectorWorldInfo || includeJevWorldInfo);
+  const worldInfoContext = preloaded?.worldInfoContext ?? await resolveWorldInfoContextMessages({
     messages,
     settings: { ...settings, includeWorldInfoEntries: includeDirectorWorldInfo || includeJevWorldInfo },
     context,
@@ -4397,6 +4437,10 @@ async function prepareController(settings, messages, context, chatId, userId, ge
     chatNotes,
     rejectedSwipe,
     regenFeedback,
+    worldInfoContext,
+    worldInfoLoaded,
+    chatMemories,
+    chatMemoriesLoaded,
     worldInfoDiagnostics: worldInfoContext.diagnostics,
     turnContext: {
       hasHistory: jevHistory.length > 0,
@@ -4417,6 +4461,7 @@ async function prepareController(settings, messages, context, chatId, userId, ge
       personaSummary: contextMessageSummary(jevContextMessages, "User Persona"),
       characterSummary: contextMessageSummary(jevContextMessages, "Character"),
       worldInfoSummary: includeJevWorldInfo ? summaryOfMessages(worldInfoContext.messages, 6000) : null,
+      chatMemoriesSummary: includeJevMemories ? chatMemories : null,
       directorNotes: combinedJevNotes,
       rejectedSwipe,
       regenFeedback,
@@ -4430,7 +4475,8 @@ function applyContextFilter(base, settings, messages, context, generationType, d
   const keepLabel = {
     "User Persona": decision ? decision.keepPersona : true,
     Character: decision ? decision.keepCharacter : true,
-    "Scene State": true
+    "Scene State": true,
+    "Chat Memories": true
   };
   const contextMessages = base.contextMessages.filter((message) => {
     const label = typeof message[CONTROLLER_CONTEXT_LABEL_KEY] === "string" ? message[CONTROLLER_CONTEXT_LABEL_KEY] : "";
@@ -4719,7 +4765,7 @@ async function handleInterceptor(messages, context) {
     if (parentSignal?.aborted)
       throw new ControllerAbortedError;
     const jevRun = await prepareJev(settings, userId);
-    prepared = await prepareController(settings, messages, context, chatId, userId, generationType, jevRun.enabled && settings.jev.includeWorldInfoEntries, { chatNotes });
+    prepared = await prepareController(settings, messages, context, chatId, userId, generationType, jevRun.enabled && settings.jev.includeWorldInfoEntries, { chatNotes, preserveMemories: jevRun.enabled && settings.jev.includeChatMemories });
     worldDoc = prepared.worldDoc;
     worldState = prepared.worldState;
     if (userId && chatId && generationId && settings.worldStateEnabled && settings.spatialTrackingEnabled && settings.backgroundSpatialSync) {
@@ -4778,10 +4824,18 @@ async function handleInterceptor(messages, context) {
       keepWorldInfo: proposedFilter.keepWorldInfo || settings.includeWorldInfoEntries && !settings.jev.includeWorldInfoEntries
     };
     const keepWorldInfo = settings.includeWorldInfoEntries && (!filterDecision || filterDecision.keepWorldInfo);
-    if (keepWorldInfo && !(jevRun.enabled && settings.jev.includeWorldInfoEntries)) {
-      const withWorldInfo = await prepareController(settings, messages, context, chatId, userId, generationType, true, { worldDoc, chatNotes });
-      worldInfoDiagnostics = withWorldInfo.worldInfoDiagnostics;
-      prepared = withWorldInfo;
+    const needsWorldInfoFetch = keepWorldInfo && !prepared.worldInfoLoaded;
+    const needsMemoriesFetch = settings.includeChatMemories && !prepared.chatMemoriesLoaded;
+    if (needsWorldInfoFetch || needsMemoriesFetch) {
+      const withDeferredContext = await prepareController(settings, messages, context, chatId, userId, generationType, keepWorldInfo || jevRun.enabled && settings.jev.includeWorldInfoEntries, {
+        worldDoc,
+        chatNotes,
+        preserveMemories: settings.includeChatMemories || jevRun.enabled && settings.jev.includeChatMemories,
+        chatMemories: prepared.chatMemoriesLoaded ? prepared.chatMemories : undefined,
+        worldInfoContext: prepared.worldInfoLoaded ? prepared.worldInfoContext : undefined
+      });
+      worldInfoDiagnostics = withDeferredContext.worldInfoDiagnostics;
+      prepared = withDeferredContext;
     }
     const compactHistory = wantsContextCompaction(gateRecords);
     prepared = applyContextFilter(prepared, settings, messages, context, generationType, filterDecision, compactHistory);
@@ -5462,6 +5516,13 @@ spindle.on?.("CHAT_SWITCHED", (payload, eventUserId) => {
   activeUserChats.set(userId, chatId);
   rememberChatUser(chatId, userId);
   pushState(userId, chatId);
+});
+spindle.on?.("USER_LOGGED_OUT", (payload, eventUserId) => {
+  const loggedOutUserId = extractContextUserId(payload) ?? (typeof eventUserId === "string" && eventUserId.trim() ? eventUserId.trim() : null);
+  if (!loggedOutUserId)
+    return;
+  if (lastFrontendUserId === loggedOutUserId)
+    lastFrontendUserId = null;
 });
 function registerCommands() {
   const commands = spindle.commands;

@@ -234,6 +234,7 @@ export interface JevStateContext {
   personaSummary?: string | null;
   characterSummary?: string | null;
   worldInfoSummary?: string | null;
+  chatMemoriesSummary?: string | null;
   directorNotes?: string | null;
   rejectedSwipe?: string | null;
   regenFeedback?: string | null;
@@ -302,6 +303,7 @@ const STATE_FIELD_SHARES: ReadonlyArray<{ key: string; share: number; min: numbe
   { key: "latest_player_action", share: 0.12, min: 120 },
   { key: "character", share: 0.16, min: 200 },
   { key: "world_info", share: 0.18, min: 200 },
+  { key: "chat_memories", share: 0.12, min: 140 },
   { key: "user_persona", share: 0.08, min: 120 },
   { key: "scene_state", share: 0.12, min: 120 },
   { key: "director_notes", share: 0.06, min: 80 },
@@ -336,6 +338,7 @@ export function buildJevState(context: JevStateContext, worldStateContext?: stri
   addOptional("character", context.characterSummary);
   addOptional("latest_player_action", context.latestPlayerAction);
   addOptional("world_info", context.worldInfoSummary);
+  addOptional("chat_memories", context.chatMemoriesSummary);
   addOptional("user_persona", context.personaSummary);
   addOptional("scene_state", typeof worldStateContext === "string" ? worldStateContext : undefined);
   addOptional("director_notes", context.directorNotes);
@@ -391,7 +394,7 @@ export function buildJevState(context: JevStateContext, worldStateContext?: stri
     chars = JSON.stringify(state).length;
   }
   if (chars > cap) {
-    for (const key of ["rejected_swipe", "regen_feedback", "director_notes", "scene_state", "user_persona", "world_info", "character", "draft_directive", "latest_player_action"]) {
+    for (const key of ["rejected_swipe", "regen_feedback", "director_notes", "scene_state", "chat_memories", "user_persona", "world_info", "character", "draft_directive", "latest_player_action"]) {
       if (chars <= cap) break;
       if (!(key in state)) continue;
       delete state[key];
