@@ -1490,6 +1490,12 @@ describe("v0.6 World tab, per-chat notes, injection controls, and Jev presets", 
       expect(injectedCss).toContain("html[data-glass] .lw-tabs");
       expect(injectedCss).toContain("--lcs-liquid-filter");
       expect(injectedCss).not.toMatch(/^\.lw-tabs\s*\{[^}]*backdrop-filter/m);
+      expect(injectedCss).toMatch(/\.lw-panel-view\s*\{[^}]*grid-template-columns:minmax\(0,1fr\)[^}]*min-width:0/);
+      expect(injectedCss).toMatch(/\.lw-world-card\s*\{[^}]*grid-template-columns:minmax\(0,1fr\)[^}]*min-width:0/);
+      expect(injectedCss).toMatch(/\.lw-space-map\s*\{[^}]*min-width:0/);
+      expect(injectedCss).toMatch(/\.lw-zone-tile\s*\{[^}]*grid-template-columns:minmax\(0,1fr\)[^}]*min-width:0/);
+      expect(injectedCss).toMatch(/\.lw-actor-bar \.lw-select\s*\{[^}]*min-width:0[^}]*max-width:100%/);
+      expect(injectedCss).toMatch(/\.lw-chip\s*\{[^}]*max-width:100%[^}]*min-width:0/);
 
     // 2. Push state + organization snapshots for LLM and Decision folders.
     onBackendMessage!({
